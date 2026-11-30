@@ -1,0 +1,19 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "desktop-web",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["apps/desktop/node_modules/vite/bin/vite.js", "apps/desktop"],
+      "env": { "GIVEMEJOB_M2_BROWSER_BENCHMARK": "1" },
+      "port": 5173
+    },
+    {
+      "name": "desktop-web-mock",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["apps/desktop/node_modules/vite/bin/vite.js", "apps/desktop", "--port", "5174"],
+      "env": { "GIVEMEJOB_M2_BROWSER_BENCHMARK": "1" },
+      "port": 5174
+    }
+  ]
+}

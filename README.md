@@ -75,10 +75,17 @@ Requirements: Node.js 24+, pnpm 11.9, stable Rust, and Python 3.13 with [uv](htt
 corepack enable
 pnpm install --frozen-lockfile
 uv sync --locked --all-groups
+```
+
+For offline search in the development build, [restore the frozen catalog](CONTRIBUTING.md#restore-the-offline-catalog). Then start the app.
+
+```powershell
 pnpm desktop:dev
 ```
 
 The app needs no PostgreSQL server at runtime. PostgreSQL is used only by the developer-side catalog exporter; copy `.env.example` to `.env` only for exporter work and never commit it.
+
+To reclaim disk space between builds, see [Clean generated files](CONTRIBUTING.md#clean-generated-files).
 
 ## Quality gates
 

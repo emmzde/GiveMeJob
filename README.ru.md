@@ -75,10 +75,17 @@ React-слой никогда не читает базу напрямую. Он 
 corepack enable
 pnpm install --frozen-lockfile
 uv sync --locked --all-groups
+```
+
+Для офлайн-поиска в режиме разработки [восстановите замороженный каталог](CONTRIBUTING.md#restore-the-offline-catalog). Затем запустите приложение.
+
+```powershell
 pnpm desktop:dev
 ```
 
 Во время работы приложению не нужен PostgreSQL. Он используется только developer-инструментом экспорта каталога; копируйте `.env.example` в `.env` лишь для работы с exporter и никогда не добавляйте этот файл в Git.
+
+Как освободить место между сборками, описано в разделе [Очистка сгенерированных файлов](CONTRIBUTING.md#clean-generated-files).
 
 ## Проверки качества
 

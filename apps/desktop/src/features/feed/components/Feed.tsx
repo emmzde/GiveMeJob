@@ -1,33 +1,22 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import {
-  CalendarDays,
-  ChartNoAxesColumnIncreasing,
-  CircleDollarSign,
-  MapPin,
-  Wifi,
-} from "lucide-react";
+import { SearchX } from "lucide-react";
 import { useEffect, useMemo, useRef } from "react";
 
 import { useAppUiStore } from "@/app/store/appUiStore";
-import {
-  formatPostedDate,
-  formatSalaryRange,
-  normalizeJobTitle,
-} from "@/features/feed/jobPresentation";
-import {
-  remoteModeLabels,
-  seniorityLabels,
-} from "@/features/feed/searchLabels";
 import { CompanyAvatar } from "@/components/ui/company-avatar";
-import { MatchBadge } from "@/features/match/MatchBadge";
+import { EmptyState } from "@/components/ui/controls";
+import { formatSalaryRange, normalizeJobTitle } from "@/features/feed/jobPresentation";
+import { remoteModeLabels } from "@/features/feed/searchLabels";
+import { MatchScore } from "@/features/match/MatchScore";
 import { useJobMatches } from "@/features/match/hooks";
-import { ShortlistButton } from "@/features/shortlist/ShortlistButton";
 import type { JobSummary, SearchCursor } from "@/lib/catalog";
-import { isEditableTarget } from "@/lib/keyboard";
+import { daysSince, formatAge, formatDate } from "@/lib/format";
 import { t } from "@/lib/i18n";
+import { isEditableTarget } from "@/lib/keyboard";
 
 interface FeedProps {
   jobs: readonly JobSummary[];
+  active: boolean;
   isCatalogReady: boolean;
   isInitialLoading: boolean;
   isFetching: boolean;
@@ -36,48 +25,102 @@ interface FeedProps {
   isFetchingNextPage: boolean;
   canLoadNextPage: boolean;
   onLoadMore(): void;
+  emptyActions?: React.ReactNode;
 }
 
-const initialSkeletonRows = [0, 1, 2, 3, 4] as const;
-const nextPageSkeletonRows = 3;
-const feedOverscan = 4;
-const loadMoreThreshold = 4;
-const virtualizationThreshold = 50;
-const jobRowEstimate = 116;
+const ROW_HEIGHT = 55;
+const VIRTUALIZATION_THRESHOLD = 60;
+const LOAD_MORE_THRESHOLD = 6;
 
-function SkeletonRow({ compact = false }: { compact?: boolean }) {
+export function freshnessDot(job: Pick<JobSummary, "status" | "postedAt">): { tone: string; label: string } {
+  if (job.status === "closed") return { tone: "dot-bad", label: t("statusClosed") };
+  if (job.status === "stale") return { tone: "dot-warn", label: t("statusStale") };
+  const age = daysSince(job.postedAt);
+  if (job.status === "active" && age !== null && age <= 14) return { tone: "dot-good", label: t("statusFresh") };
+  return { tone: "", label: job.status === "active" ? t("statusActive") : t("statusUnknown") };
+}
+
+function isNewJob(job: JobSummary): boolean {
+  const seen = daysSince(job.firstSeenAt);
+  return job.status === "active" && seen !== null && seen <= 2 && job.firstSeenAt !== undefined;
+}
+
+export function JobRow({
+  job,
+  selected,
+  compared,
+  matchProps,
+  onSelect,
+  tabIndex,
+  index,
+  total,
+}: {
+  job: JobSummary;
+  selected: boolean;
+  compared: boolean;
+  matchProps: Parameters<typeof MatchScore>[0];
+  onSelect(): void;
+  tabIndex: number;
+  index: number;
+  total: number;
+}) {
+  const salary = formatSalaryRange(job);
+  const dot = freshnessDot(job);
+  const posted = formatAge(job.postedAt ?? job.firstSeenAt);
   return (
-    <div className={`space-y-2 px-4 ${compact ? "py-2.5" : "py-3"}`}>
-      <div className="h-4 w-2/3 animate-pulse rounded-[var(--radius-sm)] bg-[var(--bg-active)]" />
-      <div className="h-3 w-1/3 animate-pulse rounded-[var(--radius-sm)] bg-[var(--bg-active)]" />
-      <div className="h-3 w-1/2 animate-pulse rounded-[var(--radius-sm)] bg-[var(--bg-active)]" />
+    <div aria-posinset={index + 1} aria-setsize={total} role="listitem">
+      <button
+        aria-current={selected ? "true" : undefined}
+        className="job-row"
+        data-compared={compared}
+        data-job-id={job.id}
+        onClick={onSelect}
+        tabIndex={tabIndex}
+        type="button"
+      >
+        <CompanyAvatar name={job.company} />
+        <span className="job-row-main">
+          <span className="job-row-title">{normalizeJobTitle(job.title)}</span>
+          <span className="job-row-sub">
+            <span>{job.company}</span>
+            {job.remoteMode ? <span className="faint">{remoteModeLabels[job.remoteMode]}</span> : null}
+            {isNewJob(job) ? <span className="job-new">{t("newBadge")}</span> : null}
+          </span>
+        </span>
+        <span className="job-row-col job-row-location">{job.locationText || "—"}</span>
+        <span className="job-row-col job-row-salary" data-empty={salary === null}>
+          {salary ?? t("salaryNotSpecified")}
+        </span>
+        <MatchScore {...matchProps} />
+        <span className="job-row-posted" title={`${dot.label}${job.postedAt ? ` · ${formatDate(job.postedAt)}` : ""}`}>
+          <span className={`dot ${dot.tone}`} aria-hidden="true" />
+          <span>{posted ?? "—"}</span>
+          <span className="sr-only">{dot.label}</span>
+        </span>
+      </button>
     </div>
   );
 }
 
-function JobListSkeleton() {
+function SkeletonRows({ count }: { count: number }) {
   return (
-    <div aria-hidden="true" data-testid="initial-search-skeleton">
-      {initialSkeletonRows.map((row) => (
-        <div className="px-1.5 py-px" key={row}>
-          <SkeletonRow />
+    <div aria-hidden="true" data-testid="feed-skeleton">
+      {Array.from({ length: count }, (_, index) => (
+        <div className="job-row" key={index}>
+          <span className="skeleton size-7" />
+          <span className="grid gap-1.5">
+            <span className="skeleton h-3 w-3/5" />
+            <span className="skeleton h-2.5 w-2/5" />
+          </span>
         </div>
       ))}
     </div>
   );
 }
 
-function EmptyFeed() {
-  return (
-    <div className="grid min-h-48 place-content-center px-6 text-center">
-      <p className="text-sm font-medium">{t("empty")}</p>
-      <p className="mt-1 text-xs text-[var(--text-secondary)]">{t("emptyHint")}</p>
-    </div>
-  );
-}
-
 export function Feed({
   jobs,
+  active,
   isCatalogReady,
   isInitialLoading,
   isFetching,
@@ -86,238 +129,119 @@ export function Feed({
   isFetchingNextPage,
   canLoadNextPage,
   onLoadMore,
+  emptyActions,
 }: FeedProps) {
   const selectedId = useAppUiStore((state) => state.selectedId);
   const selectJob = useAppUiStore((state) => state.selectJob);
-  const screen = useAppUiStore((state) => state.screen);
+  const compareIds = useAppUiStore((state) => state.compareIds);
   const jobIds = useMemo(() => jobs.map((job) => job.id), [jobs]);
   const matches = useJobMatches(jobIds);
   const scrollRef = useRef<HTMLDivElement>(null);
   const requestedCursor = useRef<SearchCursor | null>(null);
-  const skeletonCount = isFetchingNextPage ? nextPageSkeletonRows : 0;
-  const rowCount = jobs.length + skeletonCount;
-  const shouldVirtualize = jobs.length > virtualizationThreshold;
+  const virtualize = jobs.length > VIRTUALIZATION_THRESHOLD;
   // TanStack Virtual intentionally exposes mutable measurement methods.
   // eslint-disable-next-line react-hooks/incompatible-library
   const virtualizer = useVirtualizer({
-    count: rowCount,
-    enabled: shouldVirtualize,
-    estimateSize: () => jobRowEstimate,
-    getItemKey: (index) => jobs[index]?.id ?? `next-page-skeleton-${index - jobs.length}`,
+    count: jobs.length,
+    enabled: virtualize,
+    estimateSize: () => ROW_HEIGHT,
+    getItemKey: (index) => jobs[index]?.id ?? index,
     getScrollElement: () => scrollRef.current,
-    initialRect: { height: 640, width: 520 },
-    overscan: feedOverscan,
+    initialRect: { height: 720, width: 720 },
+    overscan: 8,
   });
   const virtualRows = virtualizer.getVirtualItems();
-  const lastVirtualIndex = virtualRows.at(-1)?.index;
+  const lastIndex = virtualRows.at(-1)?.index;
 
   useEffect(() => {
-    if (
-      !shouldVirtualize ||
-      !canLoadNextPage ||
-      nextCursor === null ||
-      lastVirtualIndex === undefined ||
-      lastVirtualIndex < jobs.length - loadMoreThreshold ||
-      requestedCursor.current === nextCursor
-    ) {
-      return;
-    }
-
+    if (!virtualize || !canLoadNextPage || nextCursor === null || lastIndex === undefined) return;
+    if (lastIndex < jobs.length - LOAD_MORE_THRESHOLD || requestedCursor.current === nextCursor) return;
     requestedCursor.current = nextCursor;
     onLoadMore();
-  }, [canLoadNextPage, jobs.length, lastVirtualIndex, nextCursor, onLoadMore, shouldVirtualize]);
+  }, [canLoadNextPage, jobs.length, lastIndex, nextCursor, onLoadMore, virtualize]);
 
   useEffect(() => {
-    if (shouldVirtualize || !canLoadNextPage || nextCursor === null) return;
-    const scrollElement = scrollRef.current;
-    if (scrollElement === null) return;
-
-    function loadWhenNearStaticEnd(element: HTMLDivElement): void {
-      const remaining =
-        element.scrollHeight - element.scrollTop - element.clientHeight;
-      if (
-        remaining > jobRowEstimate * loadMoreThreshold ||
-        requestedCursor.current === nextCursor
-      ) {
-        return;
-      }
+    if (virtualize || !canLoadNextPage || nextCursor === null) return;
+    const element = scrollRef.current;
+    if (!element) return;
+    const scrollElement = element;
+    function check(): void {
+      const remaining = scrollElement.scrollHeight - scrollElement.scrollTop - scrollElement.clientHeight;
+      if (remaining > ROW_HEIGHT * LOAD_MORE_THRESHOLD || requestedCursor.current === nextCursor) return;
       requestedCursor.current = nextCursor;
       onLoadMore();
     }
-
-    const handleScroll = () => loadWhenNearStaticEnd(scrollElement);
-    handleScroll();
-    scrollElement.addEventListener("scroll", handleScroll, { passive: true });
-    return () => scrollElement.removeEventListener("scroll", handleScroll);
-  }, [canLoadNextPage, nextCursor, onLoadMore, shouldVirtualize]);
+    check();
+    scrollElement.addEventListener("scroll", check, { passive: true });
+    return () => scrollElement.removeEventListener("scroll", check);
+  }, [canLoadNextPage, nextCursor, onLoadMore, virtualize]);
 
   useEffect(() => {
-    function handleNavigation(event: KeyboardEvent): void {
-      if (
-        screen !== "search" ||
-        event.ctrlKey ||
-        event.altKey ||
-        event.metaKey ||
-        isEditableTarget(event.target)
-      ) {
-        return;
-      }
+    if (!active) return;
+    function onKey(event: KeyboardEvent): void {
+      if (event.ctrlKey || event.altKey || event.metaKey || isEditableTarget(event.target)) return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       const isArrow = event.key === "ArrowDown" || event.key === "ArrowUp";
       if (isArrow && !scrollRef.current?.contains(document.activeElement)) return;
-      const delta =
-        event.key === "j" || event.key === "ArrowDown"
-          ? 1
-          : event.key === "k" || event.key === "ArrowUp"
-            ? -1
-            : 0;
+      const delta = event.key === "j" || event.key === "ArrowDown" ? 1 : event.key === "k" || event.key === "ArrowUp" ? -1 : 0;
       if (delta === 0 || jobs.length === 0) return;
       event.preventDefault();
-      const currentIndex = jobs.findIndex((job) => job.id === selectedId);
-      const nextIndex = Math.max(0, Math.min(jobs.length - 1, currentIndex + delta));
-      const nextJob = jobs[nextIndex];
-      if (!nextJob) return;
-      selectJob(nextJob.id);
-      if (shouldVirtualize) virtualizer.scrollToIndex(nextIndex, { align: "auto" });
+      const current = jobs.findIndex((job) => job.id === selectedId);
+      const nextIndex = Math.max(0, Math.min(jobs.length - 1, current + delta));
+      const next = jobs[nextIndex];
+      if (!next) return;
+      selectJob(next.id);
+      if (virtualize) virtualizer.scrollToIndex(nextIndex, { align: "auto" });
       requestAnimationFrame(() => {
-        const nextRow = scrollRef.current?.querySelector<HTMLButtonElement>(
-          `[data-job-id="${nextJob.id}"]`,
-        );
-        if (!shouldVirtualize) nextRow?.scrollIntoView?.({ block: "nearest" });
-        nextRow?.focus();
+        const row = scrollRef.current?.querySelector<HTMLButtonElement>(`[data-job-id="${next.id}"]`);
+        if (!virtualize) row?.scrollIntoView?.({ block: "nearest" });
+        row?.focus();
       });
     }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [active, jobs, selectJob, selectedId, virtualize, virtualizer]);
 
-    window.addEventListener("keydown", handleNavigation);
-    return () => window.removeEventListener("keydown", handleNavigation);
-  }, [jobs, screen, selectJob, selectedId, shouldVirtualize, virtualizer]);
-
-  function renderJob(job: JobSummary, index: number) {
-    const salary = formatSalaryRange(job);
-    const postedDate = formatPostedDate(job.postedAt);
-    const isSelected = selectedId === job.id;
+  function row(job: JobSummary, index: number) {
     return (
-      <div
-        aria-posinset={index + 1}
-        aria-setsize={jobs.length}
-        className="job-feed-item relative"
-        role="listitem"
-      >
-        <button
-          aria-current={isSelected ? "true" : undefined}
-          className={`job-feed-row group block w-full border px-5 py-4 pr-14 text-left transition-[background-color,border-color] duration-300 ease-[var(--ease)] focus-visible:outline-2 focus-visible:outline-offset-[-2px] ${
-            isSelected
-              ? "border-[var(--border-strong)] bg-[var(--surface-active)]"
-              : "border-transparent hover:bg-[var(--bg-hover)]"
-          }`}
-          data-job-id={job.id}
-          data-selected={isSelected ? "true" : "false"}
-          onClick={() => selectJob(job.id)}
-          tabIndex={selectedId === job.id || (selectedId === null && index === 0) ? 0 : -1}
-          type="button"
-        >
-          <span className="flex min-w-0 items-start gap-3">
-            <CompanyAvatar className="job-company-avatar" name={job.company} />
-            <span className="min-w-0 flex-1">
-              <span className="flex min-w-0 items-start gap-2">
-              <span className="min-w-0 flex-1">
-                <span
-                  className="job-feed-title block truncate text-[15px] font-semibold leading-5 tracking-[-0.015em] text-[var(--text)]"
-                >
-                  {normalizeJobTitle(job.title)}
-                </span>
-                <span className="mt-1 flex min-w-0 items-center gap-1.5 text-[13px] leading-4 text-[var(--text-secondary)]">
-                  <span className="truncate">{job.company}</span>
-                  <span aria-hidden="true" className="text-[var(--text-tertiary)]">·</span>
-                  <MapPin aria-hidden="true" className="size-3 shrink-0" />
-                  <span className="max-w-40 truncate">{job.locationText || "—"}</span>
-                </span>
-              </span>
-              <MatchBadge
-                breakdown={matches.byJobId.get(job.id)}
-                hasProfile={matches.hasProfile}
-                isLoading={matches.isPending}
-              />
-              </span>
-              <span className="job-feed-secondary mt-3 flex min-w-0 flex-wrap items-center gap-x-3.5 gap-y-2 text-[12px] leading-4 text-[var(--text-tertiary)]">
-              {job.remoteMode ? (
-                <span className="job-mode-badge inline-flex items-center gap-1.5">
-                  <Wifi aria-hidden="true" className="size-3 shrink-0" />
-                  {remoteModeLabels[job.remoteMode]}
-                </span>
-              ) : null}
-              {job.seniority ? (
-                <span className="inline-flex items-center gap-1">
-                  <ChartNoAxesColumnIncreasing aria-hidden="true" className="size-3.5 shrink-0" />
-                  {seniorityLabels[job.seniority]}
-                </span>
-              ) : null}
-              <span className="job-salary inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
-                <CircleDollarSign aria-hidden="true" className="size-3.5 shrink-0" />
-                {salary ?? t("salaryNotSpecified")}
-              </span>
-              {postedDate ? (
-                <span className="inline-flex items-center gap-1.5">
-                  <CalendarDays aria-hidden="true" className="size-3.5 shrink-0" />
-                  {t("posted")} {postedDate}
-                </span>
-              ) : null}
-              </span>
-            </span>
-          </span>
-        </button>
-        <span className="absolute right-4 top-4">
-          <ShortlistButton compact jobId={job.id} />
-        </span>
-      </div>
+      <JobRow
+        compared={compareIds.includes(job.id)}
+        index={index}
+        job={job}
+        matchProps={{ breakdown: matches.byJobId.get(job.id), hasProfile: matches.hasProfile, isLoading: matches.isPending }}
+        onSelect={() => selectJob(job.id)}
+        selected={selectedId === job.id}
+        tabIndex={selectedId === job.id || (selectedId === null && index === 0) ? 0 : -1}
+        total={jobs.length}
+      />
     );
   }
 
-  const showEndState =
-    isCatalogReady &&
-    jobs.length > 0 &&
-    nextCursor === null &&
-    !isFetching &&
-    errorMessage === null;
+  const showEnd = isCatalogReady && jobs.length > 0 && nextCursor === null && !isFetching && errorMessage === null;
 
   return (
-    <div
-      aria-busy={isFetching}
-      aria-label={t("searchResults")}
-      className="job-feed-region scroll-region min-h-0 flex-1 overflow-y-auto overscroll-contain"
-      ref={scrollRef}
-      role="region"
-    >
-      {isInitialLoading && jobs.length === 0 ? <JobListSkeleton /> : null}
+    <div aria-busy={isFetching} aria-label={t("searchResults")} className="feed" ref={scrollRef} role="region">
+      {isInitialLoading && jobs.length === 0 ? <SkeletonRows count={8} /> : null}
       {isCatalogReady && !isFetching && !errorMessage && jobs.length === 0 ? (
-        <EmptyFeed />
+        <EmptyState actions={emptyActions} icon={<SearchX aria-hidden="true" />} title={t("empty")}>
+          {t("emptyHint")}
+        </EmptyState>
       ) : null}
       {jobs.length > 0 ? (
-        shouldVirtualize ? (
-          <div
-            aria-label={t("jobsList")}
-            className="relative w-full"
-            data-virtualized="true"
-            role="list"
-            style={{ height: virtualizer.getTotalSize() }}
-          >
-            {virtualRows.map((row) => {
-              const job = jobs[row.index];
+        virtualize ? (
+          <div aria-label={t("jobsList")} className="relative w-full" data-virtualized="true" role="list" style={{ height: virtualizer.getTotalSize() }}>
+            {virtualRows.map((virtualRow) => {
+              const job = jobs[virtualRow.index];
               return (
                 <div
                   className="absolute left-0 top-0 w-full"
-                  data-index={row.index}
-                  key={row.key}
+                  data-index={virtualRow.index}
+                  key={virtualRow.key}
                   ref={virtualizer.measureElement}
                   role="presentation"
-                  style={{ transform: `translateY(${row.start}px)` }}
+                  style={{ transform: `translateY(${virtualRow.start}px)` }}
                 >
-                  {job ? (
-                    renderJob(job, row.index)
-                  ) : (
-                    <div aria-hidden="true" data-testid="next-page-skeleton">
-                      <SkeletonRow compact />
-                    </div>
-                  )}
+                  {job ? row(job, virtualRow.index) : null}
                 </div>
               );
             })}
@@ -325,31 +249,21 @@ export function Feed({
         ) : (
           <div aria-label={t("jobsList")} role="list">
             {jobs.map((job, index) => (
-              <div key={job.id} role="presentation">{renderJob(job, index)}</div>
-            ))}
-            {Array.from({ length: skeletonCount }, (_, index) => (
-              <div
-                aria-hidden="true"
-                className="px-1.5 py-px"
-                data-testid="next-page-skeleton"
-                key={`fallback-skeleton-${index}`}
-              >
-                <SkeletonRow compact />
+              <div key={job.id} role="presentation">
+                {row(job, index)}
               </div>
             ))}
           </div>
         )
       ) : null}
+      {isFetchingNextPage ? <SkeletonRows count={3} /> : null}
       {isFetchingNextPage ? (
         <p aria-live="polite" className="sr-only" role="status">
           {t("nextPageLoading")}
         </p>
       ) : null}
-      {showEndState ? (
-        <p
-          className="border-t border-[var(--border)] px-4 py-5 text-center text-xs text-[var(--text-tertiary)]"
-          data-testid="end-of-results"
-        >
+      {showEnd ? (
+        <p className="px-5 py-5 text-center text-[12px] text-[var(--text-tertiary)]" data-testid="end-of-results">
           {t("endOfResults")}
         </p>
       ) : null}

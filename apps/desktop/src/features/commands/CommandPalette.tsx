@@ -1,160 +1,257 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Command } from "cmdk";
 import {
-  Bookmark,
-  Bot,
+  BarChart3,
+  Bell,
   BriefcaseBusiness,
-  Filter,
+  CalendarDays,
+  DatabaseBackup,
+  FileUp,
+  FileUser,
+  Keyboard,
+  Languages,
   Monitor,
   Moon,
+  Plus,
+  RefreshCw,
   Search,
   Settings,
+  Sparkles,
+  Star,
   Sun,
-  UserRound,
+  Wand2,
+  KanbanSquare,
 } from "lucide-react";
-import { useEffect, useRef } from "react";
-import type { RefObject } from "react";
+import { useState } from "react";
+import { createPortal } from "react-dom";
 
 import { useAppUiStore } from "@/app/store/appUiStore";
-import type { AppTheme } from "@/app/store/appUiStore";
-import { isEditableTarget } from "@/lib/keyboard";
-import { t } from "@/lib/i18n";
+import type { AppScreen, AppTheme } from "@/app/store/appUiStore";
+import { toast } from "@/app/store/toastStore";
+import { createSearchDraft } from "@/features/feed/searchDraft";
+import { careerApi, careerKeys } from "@/lib/career";
+import { t, tf } from "@/lib/i18n";
+import type { MessageKey } from "@/lib/i18n";
+import { systemApi, systemKeys } from "@/lib/system";
+import { workspaceApi, workspaceKeys } from "@/lib/workspace";
 
-interface CommandPaletteProps {
-  filtersVisible: boolean;
-  onFocusSearch(): void;
-  onOpenChange(open: boolean): void;
-  onToggleFilters(): void;
-  open: boolean;
-  returnFocusRef?: RefObject<HTMLElement | null>;
-}
-
-const themeCommands: ReadonlyArray<{
-  icon: typeof Monitor;
-  label: "themeSystem" | "themeLight" | "themeDark";
-  theme: AppTheme;
-}> = [
-  { icon: Monitor, label: "themeSystem", theme: "system" },
-  { icon: Sun, label: "themeLight", theme: "light" },
-  { icon: Moon, label: "themeDark", theme: "dark" },
+const screens: ReadonlyArray<{ screen: AppScreen; label: MessageKey; icon: typeof Search; shortcut: string }> = [
+  { screen: "search", label: "navSearch", icon: Search, shortcut: "Ctrl 1" },
+  { screen: "foryou", label: "navForYou", icon: Star, shortcut: "Ctrl 2" },
+  { screen: "inbox", label: "navInbox", icon: Bell, shortcut: "Ctrl 3" },
+  { screen: "board", label: "navBoard", icon: KanbanSquare, shortcut: "Ctrl 4" },
+  { screen: "calendar", label: "navCalendar", icon: CalendarDays, shortcut: "Ctrl 5" },
+  { screen: "insights", label: "navInsights", icon: BarChart3, shortcut: "Ctrl 6" },
+  { screen: "profile", label: "navProfile", icon: FileUser, shortcut: "Ctrl 7" },
+  { screen: "studio", label: "navStudio", icon: Wand2, shortcut: "Ctrl 8" },
+  { screen: "settings", label: "navSettings", icon: Settings, shortcut: "Ctrl ," },
 ];
 
-export function CommandPalette({
-  filtersVisible,
-  onFocusSearch,
-  onOpenChange,
-  onToggleFilters,
-  open,
-  returnFocusRef,
-}: CommandPaletteProps) {
-  const theme = useAppUiStore((state) => state.theme);
-  const setPanel = useAppUiStore((state) => state.setPanel);
+const themes: ReadonlyArray<{ theme: AppTheme; label: MessageKey; icon: typeof Sun }> = [
+  { theme: "system", label: "themeSystem", icon: Monitor },
+  { theme: "light", label: "themeLight", icon: Sun },
+  { theme: "dark", label: "themeDark", icon: Moon },
+];
+
+export function CommandPalette() {
+  const open = useAppUiStore((state) => state.commandPaletteOpen);
+  const setOpen = useAppUiStore((state) => state.setCommandPaletteOpen);
   const setScreen = useAppUiStore((state) => state.setScreen);
   const setTheme = useAppUiStore((state) => state.setTheme);
-  const wasOpen = useRef(open);
-  const shortcutReturnFocus = useRef<HTMLElement | null>(null);
-  const skipNextRestore = useRef(false);
+  const language = useAppUiStore((state) => state.language);
+  const setLanguage = useAppUiStore((state) => state.setLanguage);
+  const setEmmyOpen = useAppUiStore((state) => state.setEmmyOpen);
+  const runSearch = useAppUiStore((state) => state.runSearch);
+  const openApplication = useAppUiStore((state) => state.openApplication);
+  const setShortcutsOpen = useAppUiStore((state) => state.setShortcutsOpen);
+  const queryClient = useQueryClient();
+  const [query, setQuery] = useState("");
+  const applications = useQuery({
+    queryKey: workspaceKeys.applications,
+    queryFn: () => workspaceApi.listApplications(),
+    enabled: open,
+  });
+  const savedSearches = useQuery({
+    queryKey: workspaceKeys.savedSearches,
+    queryFn: workspaceApi.listSavedSearches,
+    enabled: open,
+  });
 
-  useEffect(() => {
-    function handlePaletteShortcut(event: KeyboardEvent): void {
-      if (
-        event.key.toLocaleLowerCase("en-US") !== "k" ||
-        !event.ctrlKey ||
-        event.altKey ||
-        event.metaKey ||
-        isEditableTarget(event.target)
-      ) {
-        return;
-      }
-      event.preventDefault();
-      if (!open && document.activeElement instanceof HTMLElement) {
-        shortcutReturnFocus.current = document.activeElement;
-      }
-      onOpenChange(!open);
-    }
+  if (!open) return null;
 
-    window.addEventListener("keydown", handlePaletteShortcut);
-    return () => window.removeEventListener("keydown", handlePaletteShortcut);
-  }, [onOpenChange, open]);
-
-  useEffect(() => {
-    const closed = wasOpen.current && !open;
-    wasOpen.current = open;
-    if (!closed) return;
-    if (skipNextRestore.current) {
-      skipNextRestore.current = false;
-      shortcutReturnFocus.current = null;
-      return;
-    }
-    const target = shortcutReturnFocus.current ?? returnFocusRef?.current;
-    shortcutReturnFocus.current = null;
-    requestAnimationFrame(() => target?.focus());
-  }, [open, returnFocusRef]);
-
-  function run(action: () => void, restoreFocus = true): void {
-    skipNextRestore.current = !restoreFocus;
-    onOpenChange(false);
-    requestAnimationFrame(action);
+  function close(): void {
+    setOpen(false);
+    setQuery("");
   }
 
-  return (
-    <Command.Dialog
-      label={t("commandPalette")}
-      loop
-      onOpenChange={onOpenChange}
-      open={open}
-    >
-      <div className="command-input-row">
-        <Search aria-hidden="true" className="size-4" />
-        <Command.Input aria-label={t("commandSearch")} placeholder={t("commandSearch")} />
-      </div>
-      <Command.List>
-        <Command.Empty>{t("commandEmpty")}</Command.Empty>
-        <Command.Group heading={t("navigationPrimary")}>
-          <Command.Item onSelect={() => run(() => setScreen("search"))} value={t("jobs")}>
-            <BriefcaseBusiness aria-hidden="true" className="size-4" />
-            <span>{t("jobs")}</span>
-          </Command.Item>
-          <Command.Item onSelect={() => run(() => setScreen("shortlist"))} value={t("shortlist")}>
-            <Bookmark aria-hidden="true" className="size-4" />
-            <span>{t("shortlist")}</span>
-          </Command.Item>
-          <Command.Item onSelect={() => run(() => setScreen("profile"))} value={t("profile")}>
-            <UserRound aria-hidden="true" className="size-4" />
-            <span>{t("profile")}</span>
-          </Command.Item>
-          <Command.Item onSelect={() => run(() => setPanel("emmy"))} value={t("emmy")}>
-            <Bot aria-hidden="true" className="size-4" />
-            <span>{t("emmy")}</span>
-          </Command.Item>
-          <Command.Item onSelect={() => run(() => setScreen("settings"))} value={t("settings")}>
-            <Settings aria-hidden="true" className="size-4" />
-            <span>{t("settings")}</span>
-          </Command.Item>
-        </Command.Group>
-        <Command.Group heading={t("commandActions")}>
-          <Command.Item onSelect={() => run(onFocusSearch, false)} value={t("focusSearch")}>
-            <Search aria-hidden="true" className="size-4" />
-            <span>{t("focusSearch")}</span>
-          </Command.Item>
-          <Command.Item onSelect={() => run(onToggleFilters)} value={filtersVisible ? t("hideFilters") : t("showFilters")}>
-            <Filter aria-hidden="true" className="size-4" />
-            <span>{filtersVisible ? t("hideFilters") : t("showFilters")}</span>
-          </Command.Item>
-        </Command.Group>
-        <Command.Group heading={t("theme")}>
-          {themeCommands.map(({ icon: Icon, label, theme: option }) => (
-            <Command.Item
-              key={option}
-              onSelect={() => run(() => setTheme(option))}
-              value={t(label)}
-            >
-              <Icon aria-hidden="true" className="size-4" />
-              <span>{t(label)}</span>
-              {theme === option ? <span className="command-current">{t("current")}</span> : null}
+  function run(action: () => void | Promise<unknown>): void {
+    close();
+    void Promise.resolve(action()).catch(() => toast(t("actionFailed"), { tone: "bad" }));
+  }
+
+  const trimmed = query.trim();
+
+  return createPortal(
+    <div className="dialog-backdrop" onMouseDown={(event) => event.target === event.currentTarget && close()}>
+      <Command
+        aria-label={t("commandPalette")}
+        className="dialog palette"
+        label={t("commandPalette")}
+        loop
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            close();
+          }
+        }}
+      >
+        <Command.Input autoFocus onValueChange={setQuery} placeholder={t("commandSearch")} value={query} />
+        <Command.List>
+          <Command.Empty>{t("commandEmpty")}</Command.Empty>
+          {trimmed ? (
+            <Command.Group heading={t("commandSearchJobs")}>
+              <Command.Item
+                onSelect={() => run(() => runSearch(createSearchDraft({ text: trimmed })))}
+                value={`search-jobs ${trimmed}`}
+              >
+                <Search aria-hidden="true" />
+                {tf("commandSearchFor", { query: trimmed })}
+              </Command.Item>
+            </Command.Group>
+          ) : null}
+          <Command.Group heading={t("commandGo")}>
+            {screens.map((item) => (
+              <Command.Item key={item.screen} onSelect={() => run(() => setScreen(item.screen))} value={`go ${t(item.label)}`}>
+                <item.icon aria-hidden="true" />
+                {t(item.label)}
+                <span className="meta">{item.shortcut}</span>
+              </Command.Item>
+            ))}
+          </Command.Group>
+          <Command.Group heading={t("commandActions")}>
+            <Command.Item onSelect={() => run(() => setEmmyOpen(true))} value="emmy ask">
+              <Sparkles aria-hidden="true" />
+              {t("openEmmy")}
+              <span className="meta">Ctrl E</span>
             </Command.Item>
-          ))}
-        </Command.Group>
-      </Command.List>
-    </Command.Dialog>
+            <Command.Item
+              onSelect={() =>
+                run(async () => {
+                  const status = await systemApi.syncStart();
+                  queryClient.setQueryData(systemKeys.syncStatus, status);
+                })
+              }
+              value="sync update jobs"
+            >
+              <RefreshCw aria-hidden="true" />
+              {t("syncNow")}
+            </Command.Item>
+            <Command.Item onSelect={() => run(() => setScreen("board"))} value="new application add">
+              <Plus aria-hidden="true" />
+              {t("newApplication")}
+            </Command.Item>
+            <Command.Item
+              onSelect={() =>
+                run(async () => {
+                  const resume = await careerApi.pickResume();
+                  if (resume) {
+                    queryClient.setQueryData(careerKeys.resume, resume);
+                    void queryClient.invalidateQueries({ queryKey: ["career"] });
+                    setScreen("profile");
+                    toast(t("resumeImported"), { tone: "good", detail: resume.fileName });
+                  }
+                })
+              }
+              value="import resume cv"
+            >
+              <FileUp aria-hidden="true" />
+              {t("importResume")}
+            </Command.Item>
+            <Command.Item
+              onSelect={() =>
+                run(async () => {
+                  const backup = await systemApi.createBackup();
+                  if (backup) toast(t("backupCreated"), { tone: "good", detail: backup.fileName });
+                })
+              }
+              value="backup export"
+            >
+              <DatabaseBackup aria-hidden="true" />
+              {t("createBackup")}
+            </Command.Item>
+            <Command.Item onSelect={() => run(() => setLanguage(language === "ru" ? "en" : "ru"))} value="language язык">
+              <Languages aria-hidden="true" />
+              {language === "ru" ? "Switch to English" : "Переключить на русский"}
+            </Command.Item>
+            {themes.map((item) => (
+              <Command.Item key={item.theme} onSelect={() => run(() => setTheme(item.theme))} value={`theme ${t(item.label)}`}>
+                <item.icon aria-hidden="true" />
+                {`${t("theme")}: ${t(item.label)}`}
+              </Command.Item>
+            ))}
+            <Command.Item onSelect={() => run(() => setShortcutsOpen(true))} value="keyboard shortcuts hotkeys">
+              <Keyboard aria-hidden="true" />
+              {t("keyboardShortcuts")}
+              <span className="meta">?</span>
+            </Command.Item>
+          </Command.Group>
+          {savedSearches.data?.length ? (
+            <Command.Group heading={t("savedSearches")}>
+              {savedSearches.data.map((saved) => (
+                <Command.Item
+                  key={saved.id}
+                  onSelect={() =>
+                    run(() =>
+                      runSearch(
+                        createSearchDraft({
+                          text: saved.query.text,
+                          skills: saved.query.skills,
+                          locations: saved.query.locations,
+                          remoteModes: saved.query.remoteModes,
+                          seniorities: saved.query.seniorities,
+                          employmentTypes: saved.query.employmentTypes,
+                          salaryMinUsdYear: saved.query.salaryMinUsdYear,
+                          salaryKnownOnly: saved.query.salaryKnownOnly,
+                          sources: saved.query.sources,
+                          sort: saved.query.sort,
+                          freshness: saved.query.freshness ?? "open",
+                          postedWithinDays: saved.query.postedWithinDays,
+                        }),
+                        saved.id,
+                      ),
+                    )
+                  }
+                  value={`saved ${saved.name}`}
+                >
+                  <Sparkles aria-hidden="true" />
+                  {saved.name}
+                </Command.Item>
+              ))}
+            </Command.Group>
+          ) : null}
+          {applications.data?.length ? (
+            <Command.Group heading={t("navBoard")}>
+              {applications.data.slice(0, 60).map((application) => (
+                <Command.Item
+                  key={application.id}
+                  onSelect={() =>
+                    run(() => {
+                      setScreen("board");
+                      openApplication(application.id);
+                    })
+                  }
+                  value={`application ${application.title} ${application.company}`}
+                >
+                  <BriefcaseBusiness aria-hidden="true" />
+                  <span className="truncate">{application.title}</span>
+                  <span className="meta">{application.company}</span>
+                </Command.Item>
+              ))}
+            </Command.Group>
+          ) : null}
+        </Command.List>
+      </Command>
+    </div>,
+    document.body,
   );
 }

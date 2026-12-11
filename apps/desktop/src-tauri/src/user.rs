@@ -1,4 +1,9 @@
-use std::{collections::HashSet, fs, path::PathBuf, time::Duration};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -13,15 +18,18 @@ use crate::{
         RECENT_CONVERSATION_LIMIT,
     },
     ipc::IpcError,
+    library::LIBRARY_CATALOG_VERSION,
     search::dto::{JobId, RemoteMode, Seniority},
+    workspace::{self, JobSnapshot, Stage, WORKSPACE_SCHEMA},
 };
 
 const MAX_LIST_ITEM_LENGTH: usize = 100;
 const MAX_PROFILE_ROLES: usize = 5;
-const MAX_PROFILE_SKILLS: usize = 50;
+const MAX_PROFILE_SKILLS: usize = 80;
 const MAX_CONVERSATION_TITLE_LENGTH: usize = 60;
 const MAX_SALARY_USD_YEAR: f64 = 10_000_000.0;
-const USER_SCHEMA_VERSION: &str = "1";
+const USER_SCHEMA_VERSION: &str = "2";
+const PRE_MIGRATION_BACKUP: &str = "user.pre-v2-backup.sqlite";
 
 const USER_SCHEMA: &str = r#"
 PRAGMA foreign_keys = ON;
@@ -155,6 +163,10 @@ pub(crate) struct ProfileInput {
     pub(crate) city: Option<String>,
     pub(crate) remote_modes: Vec<RemoteMode>,
     pub(crate) salary_min_usd_year: Option<f64>,
+    #[serde(default)]
+    pub(crate) years_experience: Option<f64>,
+    #[serde(default)]
+    pub(crate) headline: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -167,6 +179,10 @@ pub(crate) struct UserProfile {
     pub(crate) city: Option<String>,
     pub(crate) remote_modes: Vec<RemoteMode>,
     pub(crate) salary_min_usd_year: Option<f64>,
+    #[serde(default)]
+    pub(crate) years_experience: Option<f64>,
+    #[serde(default)]
+    pub(crate) headline: Option<String>,
     pub(crate) version: u64,
     pub(crate) created_at: String,
     pub(crate) updated_at: String,
@@ -208,6 +224,22 @@ impl ProfileInput {
             return Err(IpcError::InvalidQuery);
         }
 
+        if self
+            .years_experience
+            .is_some_and(|years| !years.is_finite() || !(0.0..=70.0).contains(&years))
+        {
+            return Err(IpcError::InvalidQuery);
+        }
+        let headline = self
+            .headline
+            .map(|value| value.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|value| !value.is_empty());
+        if headline
+            .as_ref()
+            .is_some_and(|value| value.chars().count() > 160)
+        {
+            return Err(IpcError::InvalidQuery);
+        }
         let preferred_roles = normalize_list(self.preferred_roles)?;
         let skills = normalize_list(self.skills)?;
         let country = normalize_optional(self.country)?;
@@ -229,6 +261,8 @@ impl ProfileInput {
             city,
             remote_modes: self.remote_modes,
             salary_min_usd_year: self.salary_min_usd_year,
+            years_experience: self.years_experience,
+            headline,
         })
     }
 }
@@ -278,10 +312,11 @@ impl UserStore {
                 r#"
                 INSERT INTO profile (
                   id, preferred_roles_json, seniority, skills_json, country, city,
-                  remote_modes_json, salary_min_usd_year, version, created_at, updated_at
+                  remote_modes_json, salary_min_usd_year, years_experience, headline,
+                  version, created_at, updated_at
                 )
                 VALUES (
-                  1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, 1,
+                  1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1,
                   strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
                   strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                 )
@@ -293,6 +328,8 @@ impl UserStore {
                   city = excluded.city,
                   remote_modes_json = excluded.remote_modes_json,
                   salary_min_usd_year = excluded.salary_min_usd_year,
+                  years_experience = excluded.years_experience,
+                  headline = excluded.headline,
                   version = profile.version + 1,
                   updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                 "#,
@@ -304,6 +341,8 @@ impl UserStore {
                     input.city,
                     remote_modes,
                     input.salary_min_usd_year,
+                    input.years_experience,
+                    input.headline,
                 ],
             )
             .map_err(|_| IpcError::UserDataUnavailable)?;
@@ -314,44 +353,41 @@ impl UserStore {
         let connection = self.open()?;
         let mut statement = connection
             .prepare(
-                "SELECT job_id, catalog_version, saved_at
-                 FROM shortlist
-                 ORDER BY saved_at DESC, job_id",
+                "SELECT job_id, created_at FROM applications
+                 WHERE job_id IS NOT NULL AND archived = 0
+                 ORDER BY created_at DESC, job_id",
             )
             .map_err(|_| IpcError::UserDataUnavailable)?;
-        let records = statement
+        let rows = statement
             .query_map([], |row| {
-                let raw_id = row.get(0)?;
-                Ok((raw_id, row.get(1)?, row.get(2)?))
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(|_| IpcError::UserDataUnavailable)?
-            .map(|row| {
-                let (raw_id, catalog_version, saved_at): (i64, String, String) =
-                    row.map_err(|_| IpcError::UserDataUnavailable)?;
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| IpcError::UserDataUnavailable)?;
+        rows.into_iter()
+            .map(|(raw_id, saved_at)| {
                 Ok(ShortlistRecord {
                     job_id: JobId::from_i64(raw_id).map_err(|_| IpcError::UserDataUnavailable)?,
-                    catalog_version,
+                    catalog_version: LIBRARY_CATALOG_VERSION.to_owned(),
                     saved_at,
                 })
             })
-            .collect();
-        records
+            .collect()
     }
 
+    /// Job IDs are stable across library versions, so the catalog version is ignored.
     pub(crate) fn is_shortlisted(
         &self,
         job_id: &JobId,
-        catalog_version: &str,
+        _catalog_version: &str,
     ) -> Result<bool, IpcError> {
         let connection = self.open()?;
         let id = job_id.as_i64()?;
         connection
             .query_row(
-                "SELECT EXISTS(
-                   SELECT 1 FROM shortlist
-                   WHERE job_id = ?1 AND catalog_version = ?2
-                 )",
-                params![id, catalog_version],
+                "SELECT EXISTS(SELECT 1 FROM applications WHERE job_id = ?1 AND archived = 0)",
+                params![id],
                 |row| row.get(0),
             )
             .map_err(|_| IpcError::UserDataUnavailable)
@@ -360,13 +396,49 @@ impl UserStore {
     pub(crate) fn set_shortlist(
         &self,
         input: SetShortlistInput,
+        snapshot: Option<&JobSnapshot>,
         catalog_version: &str,
     ) -> Result<ShortlistState, IpcError> {
         if catalog_version.trim().is_empty() || catalog_version.chars().count() > 100 {
             return Err(IpcError::UserDataUnavailable);
         }
         let connection = self.open()?;
-        set_shortlist_on(&connection, input, catalog_version)
+        set_shortlist_on(&connection, input, snapshot, catalog_version)
+    }
+
+    pub(crate) fn get_setting(&self, key: &str) -> Result<Option<serde_json::Value>, IpcError> {
+        let connection = self.open()?;
+        let raw: Option<String> = connection
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| IpcError::UserDataUnavailable)?;
+        Ok(raw.and_then(|text| serde_json::from_str(&text).ok()))
+    }
+
+    pub(crate) fn set_setting(&self, key: &str, value: &serde_json::Value) -> Result<(), IpcError> {
+        let connection = self.open()?;
+        let encoded = serde_json::to_string(value).map_err(|_| IpcError::InvalidQuery)?;
+        connection
+            .execute(
+                "INSERT INTO settings(key, value_json, updated_at) VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                params![key, encoded],
+            )
+            .map_err(|_| IpcError::UserDataUnavailable)?;
+        Ok(())
+    }
+
+    /// Opens a connection with the current schema for workspace operations.
+    pub(crate) fn connection(&self) -> Result<Connection, IpcError> {
+        self.open()
+    }
+
+    pub(crate) fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     pub(crate) fn new_local_id(&self) -> Result<String, IpcError> {
@@ -629,12 +701,14 @@ impl UserStore {
             .ok_or(IpcError::InvalidQuery)?;
 
         let shortlist = if confirmed {
+            let snapshot = JobSnapshot::from(&preview.job);
             Some(set_shortlist_on(
                 &transaction,
                 SetShortlistInput {
                     job_id: preview.job.id.clone(),
                     saved: preview.saved,
                 },
+                Some(&snapshot),
                 catalog_version,
             )?)
         } else {
@@ -695,8 +769,11 @@ impl UserStore {
                 |row| row.get(0),
             )
             .map_err(|_| IpcError::UserDataUnavailable)?;
-        if schema_version != USER_SCHEMA_VERSION {
-            return Err(IpcError::UserDataUnavailable);
+        let mut connection = connection;
+        match schema_version.as_str() {
+            "1" => migrate_v1_to_v2(path, &mut connection)?,
+            USER_SCHEMA_VERSION => {}
+            _ => return Err(IpcError::UserDataUnavailable),
         }
         Ok(connection)
     }
@@ -705,44 +782,114 @@ impl UserStore {
 fn set_shortlist_on(
     connection: &Connection,
     input: SetShortlistInput,
+    snapshot: Option<&JobSnapshot>,
     catalog_version: &str,
 ) -> Result<ShortlistState, IpcError> {
     let id = input.job_id.as_i64()?;
+    let existing = workspace::application_for_job(connection, id)?;
     if input.saved {
-        connection
-            .execute(
-                "INSERT INTO shortlist (job_id, catalog_version, saved_at)
-                 VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-                 ON CONFLICT(job_id) DO UPDATE SET
-                   catalog_version = excluded.catalog_version,
-                   saved_at = excluded.saved_at",
-                params![id, catalog_version],
-            )
-            .map_err(|_| IpcError::UserDataUnavailable)?;
-        let saved_at = connection
-            .query_row(
-                "SELECT saved_at FROM shortlist WHERE job_id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
-            .map_err(|_| IpcError::UserDataUnavailable)?;
-        Ok(ShortlistState {
+        let application = match existing {
+            Some(application) if !application.archived => application,
+            Some(application) => workspace::update_application(
+                connection,
+                &workspace::UpdateApplicationInput {
+                    id: application.id,
+                    archived: Some(false),
+                    ..workspace::UpdateApplicationInput::default()
+                },
+            )?,
+            None => {
+                let snapshot = snapshot.ok_or(IpcError::InvalidQuery)?;
+                workspace::create_application(connection, Some(id), snapshot, Stage::Saved)?
+            }
+        };
+        return Ok(ShortlistState {
             job_id: input.job_id,
             saved: true,
             catalog_version: catalog_version.to_owned(),
-            saved_at: Some(saved_at),
-        })
-    } else {
-        connection
-            .execute("DELETE FROM shortlist WHERE job_id = ?1", params![id])
-            .map_err(|_| IpcError::UserDataUnavailable)?;
-        Ok(ShortlistState {
-            job_id: input.job_id,
-            saved: false,
-            catalog_version: catalog_version.to_owned(),
-            saved_at: None,
-        })
+            saved_at: Some(application.created_at),
+        });
     }
+    match existing {
+        // Unsaving only removes untouched bookmarks; real applications keep their history.
+        Some(application) if application.stage == Stage::Saved => {
+            workspace::delete_application(connection, &application.id)?;
+        }
+        Some(application) => {
+            return Ok(ShortlistState {
+                job_id: input.job_id,
+                saved: true,
+                catalog_version: catalog_version.to_owned(),
+                saved_at: Some(application.created_at),
+            });
+        }
+        None => {}
+    }
+    Ok(ShortlistState {
+        job_id: input.job_id,
+        saved: false,
+        catalog_version: catalog_version.to_owned(),
+        saved_at: None,
+    })
+}
+
+fn table_has_column(connection: &Connection, table: &str, column: &str) -> Result<bool, IpcError> {
+    let mut statement = connection
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|_| IpcError::UserDataUnavailable)?;
+    let names = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|_| IpcError::UserDataUnavailable)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| IpcError::UserDataUnavailable)?;
+    Ok(names.iter().any(|name| name == column))
+}
+
+/// Upgrades a v1 user database in one transaction after writing a consistent
+/// backup copy next to it (only when the database already holds user data).
+fn migrate_v1_to_v2(path: &Path, connection: &mut Connection) -> Result<(), IpcError> {
+    let has_data: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM profile) OR EXISTS(SELECT 1 FROM shortlist) OR EXISTS(SELECT 1 FROM conversations)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| IpcError::UserDataUnavailable)?;
+    if has_data {
+        if let Some(parent) = path.parent() {
+            let backup = parent.join(PRE_MIGRATION_BACKUP);
+            if !backup.exists() {
+                connection
+                    .execute("VACUUM INTO ?1", [backup.to_string_lossy().to_string()])
+                    .map_err(|_| IpcError::UserDataUnavailable)?;
+            }
+        }
+    }
+    let transaction = connection
+        .transaction()
+        .map_err(|_| IpcError::UserDataUnavailable)?;
+    transaction
+        .execute_batch(WORKSPACE_SCHEMA)
+        .map_err(|_| IpcError::UserDataUnavailable)?;
+    for (column, definition) in [("years_experience", "REAL"), ("headline", "TEXT")] {
+        if !table_has_column(&transaction, "profile", column)? {
+            transaction
+                .execute_batch(&format!(
+                    "ALTER TABLE profile ADD COLUMN {column} {definition}"
+                ))
+                .map_err(|_| IpcError::UserDataUnavailable)?;
+        }
+    }
+    workspace::migrate_shortlist(&transaction)?;
+    transaction
+        .execute(
+            "UPDATE user_meta SET value = ?1 WHERE key = 'schema_version'",
+            [USER_SCHEMA_VERSION],
+        )
+        .map_err(|_| IpcError::UserDataUnavailable)?;
+    transaction
+        .commit()
+        .map_err(|_| IpcError::UserDataUnavailable)
 }
 
 fn new_local_id(connection: &Connection) -> Result<String, IpcError> {
@@ -905,6 +1052,8 @@ struct StoredProfile {
     city: Option<String>,
     remote_modes_json: String,
     salary_min_usd_year: Option<f64>,
+    years_experience: Option<f64>,
+    headline: Option<String>,
     version: i64,
     created_at: String,
     updated_at: String,
@@ -915,7 +1064,8 @@ fn load_profile(connection: &Connection) -> Result<Option<UserProfile>, IpcError
         .query_row(
             r#"
             SELECT preferred_roles_json, seniority, skills_json, country, city,
-                   remote_modes_json, salary_min_usd_year, version, created_at, updated_at
+                   remote_modes_json, salary_min_usd_year, version, created_at, updated_at,
+                   years_experience, headline
             FROM profile
             WHERE id = 1
             "#,
@@ -932,6 +1082,8 @@ fn load_profile(connection: &Connection) -> Result<Option<UserProfile>, IpcError
                     version: row.get(7)?,
                     created_at: row.get(8)?,
                     updated_at: row.get(9)?,
+                    years_experience: row.get(10)?,
+                    headline: row.get(11)?,
                 })
             },
         )
@@ -961,6 +1113,8 @@ fn decode_profile(stored: StoredProfile) -> Result<UserProfile, IpcError> {
         city: stored.city,
         remote_modes,
         salary_min_usd_year: stored.salary_min_usd_year,
+        years_experience: stored.years_experience,
+        headline: stored.headline,
         version: u64::try_from(stored.version).map_err(|_| IpcError::UserDataUnavailable)?,
         created_at: stored.created_at,
         updated_at: stored.updated_at,
@@ -1026,6 +1180,19 @@ mod tests {
             city: Some(" Baku ".to_owned()),
             remote_modes: vec![RemoteMode::Remote, RemoteMode::Hybrid],
             salary_min_usd_year: Some(100_000.0),
+            years_experience: Some(6.0),
+            headline: Some("Rust engineer".to_owned()),
+        }
+    }
+
+    fn snapshot() -> crate::workspace::JobSnapshot {
+        crate::workspace::JobSnapshot {
+            title: "Rust Engineer".to_owned(),
+            company: "Acme".to_owned(),
+            location: "Remote".to_owned(),
+            source: Some("Acme via Greenhouse".to_owned()),
+            source_url: Some("https://example.test/42".to_owned()),
+            salary_text: None,
         }
     }
 
@@ -1088,6 +1255,7 @@ mod tests {
                     job_id: job_id.clone(),
                     saved: true,
                 },
+                Some(&snapshot()),
                 "1",
             )
             .expect("shortlist item should save");
@@ -1098,9 +1266,9 @@ mod tests {
         assert!(reopened
             .is_shortlisted(&job_id, "1")
             .expect("shortlist item should reload"));
-        assert!(!reopened
-            .is_shortlisted(&job_id, "2")
-            .expect("catalog version should be part of shortlist identity"));
+        assert!(reopened
+            .is_shortlisted(&job_id, "live-1")
+            .expect("job IDs are stable across library versions"));
         assert_eq!(
             reopened
                 .list_shortlist()
@@ -1115,6 +1283,7 @@ mod tests {
                     job_id,
                     saved: false,
                 },
+                None,
                 "1",
             )
             .expect("shortlist item should remove");
@@ -1123,6 +1292,58 @@ mod tests {
             .list_shortlist()
             .expect("shortlist should remain readable")
             .is_empty());
+    }
+
+    #[test]
+    fn v1_database_with_data_migrates_to_v2_after_a_backup() {
+        let directory = tempdir().expect("temporary directory should exist");
+        let path = directory.path().join("user.sqlite");
+        {
+            let connection = rusqlite::Connection::open(&path).expect("v1 database");
+            connection
+                .execute_batch(super::USER_SCHEMA)
+                .expect("v1 schema");
+            connection
+                .execute_batch(
+                    r#"
+                    INSERT INTO profile (id, preferred_roles_json, skills_json, remote_modes_json, created_at, updated_at)
+                    VALUES (1, '["Data Analyst"]', '["SQL","Tableau"]', '["remote"]', '2026-08-01T00:00:00Z', '2026-08-01T00:00:00Z');
+                    INSERT INTO shortlist (job_id, catalog_version, saved_at) VALUES
+                      (11, '1', '2026-08-02T00:00:00Z'), (12, '1', '2026-08-03T00:00:00Z');
+                    "#,
+                )
+                .expect("v1 rows");
+        }
+        let store = UserStore::for_test(path.clone());
+        let profile = store
+            .get_profile()
+            .expect("migrated")
+            .expect("profile kept");
+        assert_eq!(profile.skills, vec!["SQL", "Tableau"]);
+        assert_eq!(profile.years_experience, None);
+        assert!(
+            directory.path().join(super::PRE_MIGRATION_BACKUP).is_file(),
+            "backup written before migrating"
+        );
+        let records = store.list_shortlist().expect("shortlist from applications");
+        assert_eq!(records.len(), 2);
+        let connection = store.connection().expect("v2 connection");
+        let version: String = connection
+            .query_row(
+                "SELECT value FROM user_meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("version");
+        assert_eq!(version, "2");
+        assert_eq!(
+            crate::workspace::pending_snapshots(&connection)
+                .expect("pending")
+                .len(),
+            2
+        );
+        // A second open is a no-op.
+        UserStore::for_test(path).get_profile().expect("reopen");
     }
 
     #[test]
@@ -1147,13 +1368,22 @@ mod tests {
         assert_eq!(
             tables,
             vec![
+                "alerts",
+                "application_events",
+                "application_notes",
+                "applications",
                 "chat_messages",
                 "conversation_memory",
                 "conversations",
+                "emmy_documents",
+                "interviews",
                 "match_cache",
                 "profile",
                 "provider_health",
                 "recent_searches",
+                "reminders",
+                "resumes",
+                "saved_searches",
                 "settings",
                 "shortlist",
                 "user_meta",

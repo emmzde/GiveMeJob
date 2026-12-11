@@ -2,16 +2,32 @@ use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, State};
 use zeroize::Zeroizing;
 
+mod backup;
 #[cfg(feature = "m2-benchmark")]
 mod benchmark;
 mod catalog;
+mod commands;
+mod documents;
 mod emmy;
+mod geo;
+mod insights;
 mod ipc;
+mod library;
 mod match_score;
 mod original;
+#[cfg(test)]
+mod real_world_tests;
+mod resume;
 mod search;
+mod services;
+mod skills;
 mod support;
+mod sync;
+mod textutil;
+mod timeutil;
+mod updates;
 mod user;
+mod workspace;
 
 use catalog::{readonly_connection, CatalogHandle, CatalogManager, CatalogStatus};
 use emmy::{
@@ -38,8 +54,8 @@ use user::{
     ProfileInput, SetShortlistInput, ShortlistRecord, ShortlistState, UserProfile, UserStore,
 };
 
-struct EmmyRouterState {
-    router: Option<LlmRouter>,
+pub(crate) struct EmmyRouterState {
+    pub(crate) router: Option<LlmRouter>,
 }
 
 async fn run_catalog_query<T, F>(manager: CatalogManager, operation: F) -> Result<T, IpcError>
@@ -228,17 +244,15 @@ async fn set_shortlist(
     let catalog = catalog_state.inner().available_catalog()?;
     let store = user_state.inner().clone();
     run_catalog_handle_query(catalog, move |connection, catalog_version| {
-        let exists: bool = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM jobs WHERE id = ?1)",
-                [input.job_id.as_i64()?],
-                |row| row.get(0),
-            )
-            .map_err(|_| IpcError::CatalogCorrupt)?;
-        if !exists {
-            return Err(IpcError::NotFound);
-        }
-        store.set_shortlist(input, catalog_version)
+        let snapshot = if input.saved {
+            Some(workspace::JobSnapshot::from(&get_job_detail(
+                connection,
+                &input.job_id,
+            )?))
+        } else {
+            None
+        };
+        store.set_shortlist(input, snapshot.as_ref(), catalog_version)
     })
     .await
 }
@@ -434,19 +448,25 @@ async fn emmy_confirm_shortlist(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let manager = CatalogManager::from_app(app);
             let user_store = UserStore::from_app(app);
             let credentials = CredentialManager;
             let router = LlmRouter::new(std::sync::Arc::new(credentials.clone())).ok();
+            let services =
+                services::Services::new(app.handle().clone(), manager.clone(), user_store.clone());
             app.manage(manager.clone());
             app.manage(user_store);
             app.manage(credentials);
             app.manage(EmmyRouterState { router });
+            app.manage(services.clone());
             if let Some(window) = app.get_webview_window("main") {
                 window.show()?;
             }
             manager.initialize_background();
+            services.start();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -476,7 +496,74 @@ pub fn run() {
             emmy_create_conversation,
             emmy_load_conversation,
             emmy_send_message,
-            emmy_confirm_shortlist
+            emmy_confirm_shortlist,
+            commands::app_settings,
+            commands::save_app_settings,
+            commands::app_info,
+            commands::open_data_folder,
+            commands::sync_status,
+            commands::sync_start,
+            commands::sync_cancel,
+            commands::list_sources,
+            commands::set_sources_enabled,
+            commands::add_source,
+            commands::remove_source,
+            commands::list_applications,
+            commands::track_job,
+            commands::create_application,
+            commands::update_application,
+            commands::delete_application,
+            commands::application_detail,
+            commands::application_for_job,
+            commands::application_stats,
+            commands::add_note,
+            commands::update_note,
+            commands::delete_note,
+            commands::list_reminders,
+            commands::add_reminder,
+            commands::set_reminder_done,
+            commands::delete_reminder,
+            commands::list_interviews,
+            commands::save_interview,
+            commands::delete_interview,
+            commands::export_interviews_ics,
+            commands::list_saved_searches,
+            commands::save_saved_search,
+            commands::delete_saved_search,
+            commands::saved_search_alerts,
+            commands::mark_alerts_read,
+            commands::unread_alert_count,
+            commands::check_saved_searches,
+            commands::pick_resume,
+            commands::import_resume_file,
+            commands::get_resume,
+            commands::list_resumes,
+            commands::set_primary_resume,
+            commands::delete_resume,
+            commands::resume_analysis,
+            commands::market_overview,
+            commands::skill_gap,
+            commands::career_report,
+            commands::recommendations,
+            commands::compare_jobs,
+            commands::studio_review_resume,
+            commands::studio_tailor_resume,
+            commands::studio_cover_letter,
+            commands::studio_start_interview,
+            commands::studio_answer_question,
+            commands::studio_career_outlook,
+            commands::list_documents,
+            commands::get_document,
+            commands::delete_document,
+            commands::create_backup,
+            commands::list_backups,
+            commands::pick_backup,
+            commands::restore_backup,
+            commands::reveal_backup,
+            commands::export_data,
+            commands::check_for_updates,
+            commands::last_update_info,
+            commands::open_release_page
         ])
         .run(tauri::generate_context!())
         .expect("error while running GiveMeJob");

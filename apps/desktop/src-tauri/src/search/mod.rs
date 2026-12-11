@@ -20,8 +20,9 @@ mod validation;
 use aliases::embedded_alias_maps;
 use cursor::{cursor_clause, cursor_for_row, decode_cursor, query_fingerprint};
 use dto::{
-    EffectiveSort, JobDetail, JobId, JobSummary, LocationFacet, SearchFacets, SearchPage,
-    SearchQuery, SearchRow, SkillFacet, MAX_JOB_DESCRIPTION_LENGTH,
+    EffectiveSort, JobDetail, JobId, JobLifecycle, JobStatus, JobSummary, LocationFacet,
+    PostingLink, SearchFacets, SearchPage, SearchQuery, SearchRow, SkillFacet,
+    MAX_JOB_DESCRIPTION_LENGTH,
 };
 use facets::list_sources;
 pub(crate) use facets::{autocomplete_locations, autocomplete_skills, get_filter_options};
@@ -92,6 +93,11 @@ fn map_search_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchRow> {
             posted_at: row.get(10)?,
             source: row.get(11)?,
             attribution: row.get(12)?,
+            status: row
+                .get::<_, Option<String>>(19)?
+                .as_deref()
+                .and_then(JobStatus::parse),
+            first_seen_at: row.get(20)?,
         },
         bm25_score: row.get(13)?,
         exact_title: exact_title == 1,
@@ -102,6 +108,58 @@ fn map_search_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchRow> {
     })
 }
 
+/// True when the connection points at the live library (v2) rather than a raw seed.
+pub(crate) fn is_library(connection: &Connection) -> bool {
+    connection
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'job_meta'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+/// SQL selecting the IDs of every vacancy a search would return, with the same
+/// filters and visibility rules. Used by analytics so statistics and the job list
+/// always describe the same set of vacancies.
+pub(crate) struct Scope {
+    pub(crate) sql: String,
+    pub(crate) params: Vec<Value>,
+}
+
+pub(crate) fn scope(connection: &Connection, request: &SearchQuery) -> Result<Scope, IpcError> {
+    let mut request = request.clone();
+    request.cursor = None;
+    request.limit = 1;
+    let request = validate_and_normalize(&request)?;
+    let aliases = embedded_alias_maps()?;
+    let parts = build_query_parts(&request, aliases, is_library(connection));
+    Ok(Scope {
+        sql: format!("SELECT job.id AS id {} {}", parts.from, parts.where_clause),
+        params: parts.where_parameters,
+    })
+}
+
+/// Union of several scopes (for example one per preferred role).
+pub(crate) fn union_scope(scopes: Vec<Scope>) -> Option<Scope> {
+    if scopes.is_empty() {
+        return None;
+    }
+    let mut params = Vec::new();
+    let mut parts = Vec::new();
+    for scope in scopes {
+        parts.push(scope.sql);
+        params.extend(scope.params);
+    }
+    Some(Scope {
+        sql: parts.join(" UNION "),
+        params,
+    })
+}
+
 pub(crate) fn search_catalog(
     connection: &Connection,
     request: &SearchQuery,
@@ -109,7 +167,24 @@ pub(crate) fn search_catalog(
 ) -> Result<SearchPage<JobSummary>, IpcError> {
     let request = validate_and_normalize(request)?;
     let aliases = embedded_alias_maps()?;
-    let parts = build_query_parts(&request, aliases);
+    let library = is_library(connection);
+    if !library
+        && (request.first_seen_after.is_some() || request.freshness == dto::Freshness::Active)
+    {
+        // A raw seed has no lifecycle data: nothing was "first seen" by a sync.
+        return Ok(SearchPage {
+            items: Vec::new(),
+            next_cursor: None,
+            total: Some(0),
+            suggestion: None,
+        });
+    }
+    let parts = build_query_parts(&request, aliases, library);
+    let (status_sql, first_seen_sql) = if parts.library {
+        ("meta.status", "meta.first_seen_at")
+    } else {
+        ("NULL", "NULL")
+    };
     let fingerprint = query_fingerprint(&request)?;
     let position = request
         .cursor
@@ -187,7 +262,8 @@ pub(crate) fn search_catalog(
                 {exact_title_sql} AS exact_title,
                 {exact_skill_sql} AS exact_skill_matches,
                 {sort_number} AS sort_number, {sort_text} AS sort_text,
-                count(*) OVER () AS total_count
+                count(*) OVER () AS total_count,
+                {status_sql} AS job_status, {first_seen_sql} AS job_first_seen
               {} {}
             ),
             selected AS (
@@ -203,7 +279,8 @@ pub(crate) fn search_catalog(
               result_job.posted_at, result_job.source, result_job.attribution,
               selected.bm25_score, selected.exact_title,
               selected.exact_skill_matches, selected.sort_number,
-              selected.sort_text, selected.total_count
+              selected.sort_text, selected.total_count,
+              selected.job_status, selected.job_first_seen
             FROM selected
             JOIN jobs AS result_job ON result_job.id = selected.id
             {selected_order}",
@@ -216,7 +293,8 @@ pub(crate) fn search_catalog(
               page.seniority, page.salary_min, page.salary_max, page.salary_currency,
               page.salary_period, page.posted_at, page.source, page.attribution,
               page.bm25_score, page.exact_title, page.exact_skill_matches,
-              page.sort_number, page.sort_text, NULL
+              page.sort_number, page.sort_text, NULL,
+              page.job_status, page.job_first_seen
             FROM (
               SELECT
                 job.id, job.title, job.company, job.location_text, job.remote_mode,
@@ -225,7 +303,8 @@ pub(crate) fn search_catalog(
                 {bm25_sql} AS bm25_score,
                 {exact_title_sql} AS exact_title,
                 {exact_skill_sql} AS exact_skill_matches,
-                {sort_number} AS sort_number, {sort_text} AS sort_text
+                {sort_number} AS sort_number, {sort_text} AS sort_text,
+                {status_sql} AS job_status, {first_seen_sql} AS job_first_seen
               {} {}
             ) AS page
             {cursor_where}
@@ -276,7 +355,7 @@ pub(crate) fn get_job_detail(
               id, title, company, location_text, remote_mode, seniority,
               salary_min, salary_max, salary_currency, salary_period, posted_at,
               source, attribution, description_text, employment_type,
-              salary_usd_year, source_url, apply_url, snapshot_version
+              salary_usd_year, source_url, apply_url, snapshot_version, country
              FROM jobs
              WHERE id = ?",
             params![id],
@@ -303,6 +382,8 @@ pub(crate) fn get_job_detail(
                     source_url: row.get(16)?,
                     apply_url: row.get(17)?,
                     snapshot_version: row.get(18)?,
+                    country: row.get(19)?,
+                    lifecycle: None,
                 })
             },
         )
@@ -323,7 +404,82 @@ pub(crate) fn get_job_detail(
         .map_err(|_| IpcError::Internal)?
         .collect::<Result<Vec<String>, _>>()
         .map_err(|_| IpcError::CatalogCorrupt)?;
+    if is_library(connection) {
+        detail.lifecycle = load_lifecycle(connection, id)?;
+    }
     Ok(detail)
+}
+
+fn load_lifecycle(connection: &Connection, id: i64) -> Result<Option<JobLifecycle>, IpcError> {
+    let row = connection
+        .query_row(
+            "SELECT meta.status, meta.origin, meta.first_seen_at, meta.last_seen_at, meta.closed_at,
+                    meta.expires_at, source.last_success_at, meta.dedup_key, coalesce(meta.duplicate_of, meta.job_id)
+             FROM job_meta AS meta
+             LEFT JOIN sync_sources AS source ON source.id = meta.board_key
+             WHERE meta.job_id = ?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| IpcError::CatalogCorrupt)?;
+    let Some((
+        status,
+        origin,
+        first_seen_at,
+        last_seen_at,
+        closed_at,
+        expires_at,
+        synced,
+        key,
+        primary,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let mut statement = connection
+        .prepare(
+            "SELECT job.source, job.attribution, job.source_url
+             FROM job_meta AS meta JOIN jobs AS job ON job.id = meta.job_id
+             WHERE meta.dedup_key = ?1 AND meta.job_id <> ?2 AND meta.status <> 'closed'
+               AND (meta.duplicate_of = ?3 OR meta.job_id = ?3)
+             ORDER BY job.source, job.id
+             LIMIT 10",
+        )
+        .map_err(|_| IpcError::Internal)?;
+    let also_posted_on = statement
+        .query_map(params![key, id, primary], |row| {
+            Ok(PostingLink {
+                source: row.get(0)?,
+                attribution: row.get(1)?,
+                source_url: row.get(2)?,
+            })
+        })
+        .map_err(|_| IpcError::Internal)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| IpcError::CatalogCorrupt)?;
+    Ok(Some(JobLifecycle {
+        status: JobStatus::parse(&status).ok_or(IpcError::CatalogCorrupt)?,
+        origin,
+        first_seen_at,
+        last_seen_at,
+        closed_at,
+        expires_at,
+        source_synced_at: synced,
+        also_posted_on,
+    }))
 }
 
 fn nonnegative_count(value: i64) -> rusqlite::Result<u64> {

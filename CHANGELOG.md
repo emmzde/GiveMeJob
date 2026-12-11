@@ -2,6 +2,35 @@
 
 All notable changes to GiveMeJob! are documented in this file.
 
+## [Unreleased] - 2.0 in progress
+
+Work in progress; not released and not yet buildable as a whole. The Rust core is
+complete and tested (185 tests, clippy clean); the redesigned frontend is about half
+written and does not compile yet. Status per requirement and the remaining plan:
+[docs/V2_PLAN.md](docs/V2_PLAN.md).
+
+### Added (core)
+
+- Live job library built from the frozen catalog on first launch, with de-duplication,
+  `active` / `stale` / `closed` lifecycle and per-posting freshness data.
+- Opt-in background sync from public job APIs (Himalayas, Greenhouse, Lever, Ashby,
+  Arbeitnow, Remote OK, Jobicy), user-added company boards and daily ECB exchange rates.
+- Saved searches with new-match alerts and Windows notifications.
+- Application tracking: stages, history, notes, reminders, interviews with .ics export,
+  and job-search statistics.
+- Resume import from PDF, DOCX and text with skills, experience and education extraction.
+- Match v2 with hard/soft skills, constraints and confidence; skill gap analysis with a
+  learning plan; market, salary and career reports; recommendations; job comparison.
+- Emmy Studio tasks: resume review, tailoring that flags unsupported claims, cover letters,
+  interview practice with feedback and career outlook. Anthropic provider support.
+- Backups (`.gmjbackup`), restore, automatic daily backups, JSON and CSV export.
+- Update check against GitHub releases (opt-in, no automatic install).
+
+### Changed
+
+- User data schema v2 with an automatic migration from v1 and a backup taken first.
+- New design tokens (graphite surfaces, one accent, Emmy amber) replace the v1 OLED theme.
+
 ## [1.1.0] - 2026-11-26
 
 ### Changed

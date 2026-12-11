@@ -173,6 +173,56 @@ pub(crate) enum SearchSort {
     Salary,
 }
 
+/// Which vacancies a search may return, based on the live library lifecycle.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Freshness {
+    /// Confirmed and possibly outdated vacancies (closed ones are hidden).
+    #[default]
+    Open,
+    /// Only vacancies confirmed by a recent sync.
+    Active,
+    /// Everything, including closed postings.
+    All,
+}
+
+impl Freshness {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Active => "active",
+            Self::All => "all",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum JobStatus {
+    Active,
+    Stale,
+    Closed,
+}
+
+impl JobStatus {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "active" => Some(Self::Active),
+            "stale" => Some(Self::Stale),
+            "closed" => Some(Self::Closed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PostingLink {
+    pub(crate) source: String,
+    pub(crate) attribution: String,
+    pub(crate) source_url: String,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SearchQuery {
@@ -188,6 +238,38 @@ pub(crate) struct SearchQuery {
     pub(crate) sort: SearchSort,
     pub(crate) limit: u32,
     pub(crate) cursor: Option<String>,
+    #[serde(default)]
+    pub(crate) freshness: Freshness,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) posted_within_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) companies: Vec<String>,
+    /// Only vacancies the library first saw after this RFC 3339 instant (alerts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) first_seen_after: Option<String>,
+}
+
+impl Default for SearchQuery {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            skills: Vec::new(),
+            locations: Vec::new(),
+            remote_modes: Vec::new(),
+            seniorities: Vec::new(),
+            employment_types: Vec::new(),
+            salary_min_usd_year: None,
+            salary_known_only: false,
+            sources: Vec::new(),
+            sort: SearchSort::Newest,
+            limit: 20,
+            cursor: None,
+            freshness: Freshness::Open,
+            posted_within_days: None,
+            companies: Vec::new(),
+            first_seen_after: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema)]
@@ -206,6 +288,35 @@ pub(crate) struct JobSummary {
     pub(crate) posted_at: Option<String>,
     pub(crate) source: String,
     pub(crate) attribution: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) status: Option<JobStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) first_seen_at: Option<String>,
+}
+
+impl From<&JobDetail> for JobSummary {
+    fn from(job: &JobDetail) -> Self {
+        Self {
+            id: job.id.clone(),
+            title: job.title.clone(),
+            company: job.company.clone(),
+            location_text: job.location_text.clone(),
+            remote_mode: job.remote_mode,
+            seniority: job.seniority,
+            salary_min: job.salary_min,
+            salary_max: job.salary_max,
+            salary_currency: job.salary_currency.clone(),
+            salary_period: job.salary_period.clone(),
+            posted_at: job.posted_at.clone(),
+            source: job.source.clone(),
+            attribution: job.attribution.clone(),
+            status: job.lifecycle.as_ref().map(|lifecycle| lifecycle.status),
+            first_seen_at: job
+                .lifecycle
+                .as_ref()
+                .map(|lifecycle| lifecycle.first_seen_at.clone()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema)]
@@ -243,6 +354,24 @@ pub(crate) struct JobDetail {
     pub(crate) source_url: String,
     pub(crate) apply_url: Option<String>,
     pub(crate) snapshot_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) lifecycle: Option<JobLifecycle>,
+}
+
+/// Freshness information from the live library.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct JobLifecycle {
+    pub(crate) status: JobStatus,
+    pub(crate) origin: String,
+    pub(crate) first_seen_at: String,
+    pub(crate) last_seen_at: Option<String>,
+    pub(crate) closed_at: Option<String>,
+    pub(crate) expires_at: Option<String>,
+    pub(crate) source_synced_at: Option<String>,
+    pub(crate) also_posted_on: Vec<PostingLink>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]

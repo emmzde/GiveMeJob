@@ -25,6 +25,27 @@ const matchReasonCodeSchema = z.enum([
   "salary_below",
 ]);
 const matchScoreSchema = z.number().int().min(0).max(100);
+export const constraintKindSchema = z.enum([
+  "work_mode",
+  "location",
+  "remote_region",
+  "salary",
+  "salary_unknown",
+  "seniority",
+  "experience",
+  "language",
+  "closed",
+  "possibly_outdated",
+]);
+export const constraintSeveritySchema = z.enum(["blocker", "warning", "info"]);
+const matchConstraintSchema = z
+  .object({
+    kind: constraintKindSchema,
+    severity: constraintSeveritySchema,
+    values: z.array(z.string()).max(10),
+  })
+  .strict();
+export const matchConfidenceSchema = z.enum(["low", "medium", "high"]);
 const matchReasonSchema = z
   .object({
     component: matchComponentNameSchema,
@@ -46,6 +67,16 @@ export const matchBreakdownSchema = z
       .strict(),
     strengths: z.array(matchReasonSchema).max(5),
     gaps: z.array(matchReasonSchema).max(5),
+    skills: z
+      .object({
+        matched: z.array(z.string()),
+        missing: z.array(z.string()),
+        matchedSoft: z.array(z.string()),
+        missingSoft: z.array(z.string()),
+      })
+      .strict(),
+    constraints: z.array(matchConstraintSchema).max(20),
+    confidence: matchConfidenceSchema,
   })
   .strict();
 const jobMatchSchema = z
@@ -67,6 +98,9 @@ export type MatchComponentName = z.infer<typeof matchComponentNameSchema>;
 export type MatchReasonCode = z.infer<typeof matchReasonCodeSchema>;
 export type MatchReason = z.infer<typeof matchReasonSchema>;
 export type MatchBreakdown = z.infer<typeof matchBreakdownSchema>;
+export type MatchConstraint = z.infer<typeof matchConstraintSchema>;
+export type ConstraintKind = z.infer<typeof constraintKindSchema>;
+export type MatchConfidence = z.infer<typeof matchConfidenceSchema>;
 export type JobMatch = z.infer<typeof jobMatchSchema>;
 
 interface MatchApi {

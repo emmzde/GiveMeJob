@@ -1,101 +1,156 @@
-import { Bookmark, BriefcaseBusiness, MessageSquareText, Settings, Sparkles, UserRound } from "lucide-react";
-import type { LucideIcon } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
+import {
+  BarChart3,
+  Bell,
+  CalendarDays,
+  FileUser,
+  KanbanSquare,
+  Plus,
+  Search,
+  Settings,
+  Sparkles,
+  Star,
+  Wand2,
+} from "lucide-react";
+import type { ReactNode } from "react";
 
-import type { AppScreen } from "@/app/store/appUiStore";
 import { useAppUiStore } from "@/app/store/appUiStore";
+import type { AppScreen } from "@/app/store/appUiStore";
+import { createSearchDraft } from "@/features/feed/searchDraft";
 import { t } from "@/lib/i18n";
-import type { MessageKey } from "@/lib/i18n";
-import { openSupportLink } from "@/lib/support";
-import { cn } from "@/lib/utils";
+import { workspaceApi, workspaceKeys } from "@/lib/workspace";
 
-interface NavItem {
-  icon: LucideIcon;
-  key: "search" | "shortlist" | "profile" | "emmy" | "settings";
-  labelKey: MessageKey;
-}
-
-const groups: readonly (readonly NavItem[])[] = [
-  [
-    { key: "search", labelKey: "jobs", icon: BriefcaseBusiness },
-    { key: "shortlist", labelKey: "shortlist", icon: Bookmark },
-    { key: "profile", labelKey: "profile", icon: UserRound },
-  ],
-  [
-    { key: "emmy", labelKey: "emmy", icon: Sparkles },
-    { key: "settings", labelKey: "settings", icon: Settings },
-  ],
-];
-
-function GithubGlyph() {
+function NavItem({
+  screen,
+  icon,
+  label,
+  shortcut,
+  count,
+  unread,
+  className,
+}: {
+  screen: AppScreen;
+  icon: ReactNode;
+  label: string;
+  shortcut?: string;
+  count?: number;
+  unread?: number;
+  className?: string;
+}) {
+  const current = useAppUiStore((state) => state.screen);
+  const setScreen = useAppUiStore((state) => state.setScreen);
   return (
-    <svg aria-hidden="true" className="size-[18px] shrink-0" fill="currentColor" viewBox="0 0 24 24">
-      <path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.69c-2.78.61-3.37-1.18-3.37-1.18-.45-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.61.07-.61 1 .07 1.53 1.03 1.53 1.03.89 1.53 2.34 1.09 2.91.83.09-.65.35-1.09.64-1.34-2.22-.25-4.56-1.11-4.56-4.94 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.64 0 0 .84-.27 2.75 1.02A9.6 9.6 0 0 1 12 7c.85 0 1.71.11 2.51.34 1.91-1.29 2.75-1.02 2.75-1.02.55 1.37.2 2.39.1 2.64.64.7 1.03 1.59 1.03 2.68 0 3.84-2.34 4.68-4.57 4.93.36.31.68.92.68 1.85V21c0 .27.18.58.69.48A10 10 0 0 0 12 2Z" />
-    </svg>
+    <button
+      aria-current={current === screen ? "page" : undefined}
+      aria-keyshortcuts={shortcut}
+      className={`nav-item ${className ?? ""}`}
+      onClick={() => setScreen(screen)}
+      title={label}
+      type="button"
+    >
+      {icon}
+      <span className="nav-label">{label}</span>
+      {unread ? <span className="nav-unread">{unread > 99 ? "99+" : unread}</span> : null}
+      {!unread && count ? <span className="nav-count">{count}</span> : null}
+    </button>
   );
 }
 
 export function NavigationSidebar() {
-  const panel = useAppUiStore((state) => state.panel);
-  const screen = useAppUiStore((state) => state.screen);
-  const selectedId = useAppUiStore((state) => state.selectedId);
-  const setPanel = useAppUiStore((state) => state.setPanel);
-  const setScreen = useAppUiStore((state) => state.setScreen);
-
-  function select(key: NavItem["key"]): void {
-    if (key === "emmy") {
-      setPanel(panel === "emmy" ? (selectedId ? "job_detail" : null) : "emmy");
-      return;
-    }
-    setScreen(key satisfies AppScreen);
-  }
+  const applications = useQuery({ queryKey: workspaceKeys.applications, queryFn: () => workspaceApi.listApplications() });
+  const unread = useQuery({ queryKey: workspaceKeys.unread, queryFn: workspaceApi.unreadAlertCount, staleTime: 30_000 });
+  const savedSearches = useQuery({ queryKey: workspaceKeys.savedSearches, queryFn: workspaceApi.listSavedSearches });
+  const runSearch = useAppUiStore((state) => state.runSearch);
+  const pendingSearchId = useAppUiStore((state) => state.pendingSearch?.savedSearchId ?? null);
+  const activeCount = applications.data?.filter((item) => !item.archived && item.stage !== "rejected").length ?? 0;
 
   return (
-    <aside className="navigation-sidebar">
-      <nav aria-label={t("navigationPrimary")} className="sidebar-nav scroll-region">
-        {groups.map((group, groupIndex) => (
-          <div className="sidebar-group" key={groupIndex}>
-            {group.map(({ icon: Icon, key, labelKey }) => {
-              const active = key !== "emmy" && key === screen;
-              const pressed = key === "emmy" && panel === "emmy";
-              const label = t(labelKey);
-              return (
-                <button
-                  aria-current={key !== "emmy" && active ? "page" : undefined}
-                  aria-label={label}
-                  aria-pressed={key === "emmy" ? pressed : undefined}
-                  className={cn("sidebar-nav-item", (active || pressed) && "is-active")}
-                  key={key}
-                  onClick={() => select(key)}
-                  type="button"
-                >
-                  <Icon aria-hidden="true" className="size-[18px] shrink-0" />
-                  <span className="sidebar-nav-label">{label}</span>
-                  {active || pressed ? <span aria-hidden="true" className="sidebar-nav-dot" /> : null}
-                </button>
-              );
-            })}
-          </div>
-        ))}
-      </nav>
-
-      <nav aria-label={t("supportSection")} className="sidebar-group sidebar-support">
-        <button
-          className="sidebar-nav-item"
-          onClick={() => void openSupportLink("feedback").catch(() => undefined)}
-          type="button"
-        >
-          <MessageSquareText aria-hidden="true" className="size-[18px] shrink-0" />
-          <span className="sidebar-nav-label">{t("feedback")}</span>
-        </button>
-        <button
-          className="sidebar-nav-item"
-          onClick={() => void openSupportLink("github").catch(() => undefined)}
-          type="button"
-        >
-          <GithubGlyph />
-          <span className="sidebar-nav-label">{t("githubAuthor")}</span>
-        </button>
-      </nav>
-    </aside>
+    <nav aria-label={t("mainNavigation")} className="sidebar">
+      <div className="nav-group">
+        <NavItem icon={<Search aria-hidden="true" />} label={t("navSearch")} screen="search" shortcut="Control+1" />
+        <NavItem icon={<Star aria-hidden="true" />} label={t("navForYou")} screen="foryou" shortcut="Control+2" />
+        <NavItem
+          icon={<Bell aria-hidden="true" />}
+          label={t("navInbox")}
+          screen="inbox"
+          shortcut="Control+3"
+          unread={unread.data ?? 0}
+        />
+      </div>
+      <div className="nav-group">
+        <NavItem
+          count={activeCount}
+          icon={<KanbanSquare aria-hidden="true" />}
+          label={t("navBoard")}
+          screen="board"
+          shortcut="Control+4"
+        />
+        <NavItem icon={<CalendarDays aria-hidden="true" />} label={t("navCalendar")} screen="calendar" shortcut="Control+5" />
+        <NavItem icon={<BarChart3 aria-hidden="true" />} label={t("navInsights")} screen="insights" shortcut="Control+6" />
+      </div>
+      <div className="nav-group">
+        <NavItem icon={<FileUser aria-hidden="true" />} label={t("navProfile")} screen="profile" shortcut="Control+7" />
+        <NavItem
+          className="nav-item-emmy"
+          icon={<Wand2 aria-hidden="true" />}
+          label={t("navStudio")}
+          screen="studio"
+          shortcut="Control+8"
+        />
+      </div>
+      <div className="nav-group">
+        <div className="nav-group-title">
+          <span>{t("savedSearches")}</span>
+          <button
+            aria-label={t("saveCurrentSearch")}
+            className="btn btn-ghost btn-sm btn-icon"
+            onClick={() => runSearch(createSearchDraft(), null)}
+            title={t("savedSearchHowTo")}
+            type="button"
+          >
+            <Plus aria-hidden="true" />
+          </button>
+        </div>
+        {savedSearches.data?.length ? (
+          savedSearches.data.map((saved) => (
+            <button
+              aria-current={pendingSearchId === saved.id ? "page" : undefined}
+              className="nav-item"
+              key={saved.id}
+              onClick={() =>
+                runSearch(
+                  createSearchDraft({
+                    text: saved.query.text,
+                    skills: saved.query.skills,
+                    locations: saved.query.locations,
+                    remoteModes: saved.query.remoteModes,
+                    seniorities: saved.query.seniorities,
+                    employmentTypes: saved.query.employmentTypes,
+                    salaryMinUsdYear: saved.query.salaryMinUsdYear,
+                    salaryKnownOnly: saved.query.salaryKnownOnly,
+                    sources: saved.query.sources,
+                    sort: saved.query.sort,
+                    freshness: saved.query.freshness ?? "open",
+                    postedWithinDays: saved.query.postedWithinDays,
+                  }),
+                  saved.id,
+                )
+              }
+              title={saved.name}
+              type="button"
+            >
+              <Sparkles aria-hidden="true" />
+              <span className="nav-label">{saved.name}</span>
+              {saved.unread ? <span className="nav-unread">{saved.unread}</span> : null}
+            </button>
+          ))
+        ) : (
+          <p className="px-2 py-1 text-[12px] text-[var(--text-tertiary)]">{t("savedSearchesEmpty")}</p>
+        )}
+      </div>
+      <div className="mt-auto nav-group">
+        <NavItem icon={<Settings aria-hidden="true" />} label={t("navSettings")} screen="settings" shortcut="Control+," />
+      </div>
+    </nav>
   );
 }

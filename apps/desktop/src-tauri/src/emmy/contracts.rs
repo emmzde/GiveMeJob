@@ -39,11 +39,18 @@ pub(crate) enum EmmyProvider {
     Gemini,
     Openrouter,
     Cerebras,
+    Anthropic,
     Custom,
 }
 
 impl EmmyProvider {
-    pub(crate) const ALL: [Self; 4] = [Self::Groq, Self::Gemini, Self::Openrouter, Self::Cerebras];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Groq,
+        Self::Gemini,
+        Self::Openrouter,
+        Self::Cerebras,
+        Self::Anthropic,
+    ];
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
@@ -51,6 +58,7 @@ impl EmmyProvider {
             Self::Gemini => "gemini",
             Self::Openrouter => "openrouter",
             Self::Cerebras => "cerebras",
+            Self::Anthropic => "anthropic",
             Self::Custom => "custom",
         }
     }
@@ -299,6 +307,9 @@ impl EmmyResponse {
     rename_all = "snake_case",
     deny_unknown_fields
 )]
+// Tool calls are parsed once per model turn and consumed immediately; boxing the
+// search query would only add indirection to the wire format's hot path.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum EmmyToolCall {
     SearchJobs(SearchQuery),
     GetJob(JobToolArgs),
@@ -647,8 +658,9 @@ mod tests {
 
     #[test]
     fn provider_and_error_enums_are_closed_and_include_cerebras() {
-        assert_eq!(EmmyProvider::ALL.len(), 4);
+        assert_eq!(EmmyProvider::ALL.len(), 5);
         assert_eq!(EmmyProvider::ALL[3], EmmyProvider::Cerebras);
+        assert_eq!(EmmyProvider::ALL[4], EmmyProvider::Anthropic);
         assert!(serde_json::from_value::<LlmError>(json!({
             "code": "timeout",
             "providerMessage": "secret raw response"

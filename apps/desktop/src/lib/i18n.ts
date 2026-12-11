@@ -1,4 +1,5 @@
 import productConfig from "../../../../config/product.json";
+import { v2En, v2Ru } from "@/lib/messages";
 
 const messages = {
   ru: {
@@ -369,9 +370,11 @@ const messages = {
   },
 } as const;
 
-export type MessageKey = keyof (typeof messages)["ru"];
+const ruMessages = { ...messages.ru, ...v2Ru };
 
-const englishMessages = {
+export type MessageKey = keyof typeof ruMessages;
+
+const englishV1Messages = {
   jobs: "Jobs",
   shortlist: "Shortlist",
   profile: "Profile",
@@ -736,7 +739,9 @@ const englishMessages = {
   matchReasonLocationMismatch: "The location or work mode does not match",
   matchReasonSalaryMeets: "The salary meets your stated minimum",
   matchReasonSalaryBelow: "The salary is below your stated minimum",
-} satisfies Record<MessageKey, string>;
+} satisfies Record<keyof (typeof messages)["ru"], string>;
+
+const englishMessages: Record<MessageKey, string> = { ...englishV1Messages, ...v2En };
 
 export type AppLocale = "ru" | "en";
 
@@ -760,5 +765,12 @@ export function getActiveLocale(): AppLocale {
 }
 
 export function t(key: MessageKey, locale: AppLocale = activeLocale): string {
-  return locale === "en" ? englishMessages[key] : messages.ru[key];
+  return locale === "en" ? englishMessages[key] : ruMessages[key];
+}
+
+/** Translates and fills `{name}` placeholders. */
+export function tf(key: MessageKey, values: Record<string, string | number>, locale: AppLocale = activeLocale): string {
+  return t(key, locale).replace(/\{(\w+)\}/g, (match, name: string) =>
+    name in values ? String(values[name]) : match,
+  );
 }

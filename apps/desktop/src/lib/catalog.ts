@@ -53,6 +53,8 @@ export const employmentTypeSchema = z.enum([
   "other",
 ]);
 export const searchSortSchema = z.enum(["relevance", "newest", "salary"]);
+export const freshnessSchema = z.enum(["open", "active", "all"]);
+export const jobStatusSchema = z.enum(["active", "stale", "closed"]);
 export const jobIdSchema = z.string().regex(/^[1-9]\d*$/).brand<"JobId">();
 export const searchCursorSchema = z
   .string()
@@ -94,6 +96,10 @@ export const searchQuerySchema = z
     sort: searchSortSchema,
     limit: z.number().int().min(1).max(50),
     cursor: searchCursorSchema.optional(),
+    freshness: freshnessSchema.optional(),
+    postedWithinDays: z.number().int().min(1).max(3650).optional(),
+    companies: z.array(filterValueSchema).max(20).optional(),
+    firstSeenAfter: z.string().min(1).max(64).optional(),
   })
   .strict();
 
@@ -116,6 +122,7 @@ const catalogStageSchema = z.enum([
   "activating",
   "opening",
   "cleaning_up",
+  "building_library",
 ]);
 export const catalogStatusSchema = z
   .object({
@@ -144,6 +151,29 @@ export const jobSummarySchema = z
     postedAt: z.string().min(1).nullable(),
     source: z.string().min(1),
     attribution: z.string().min(1),
+    status: jobStatusSchema.optional(),
+    firstSeenAt: z.string().min(1).optional(),
+  })
+  .strict();
+
+const postingLinkSchema = z
+  .object({
+    source: z.string().min(1),
+    attribution: z.string().min(1),
+    sourceUrl: z.string().min(1),
+  })
+  .strict();
+
+export const jobLifecycleSchema = z
+  .object({
+    status: jobStatusSchema,
+    origin: z.string().min(1),
+    firstSeenAt: z.string().min(1),
+    lastSeenAt: z.string().min(1).nullable(),
+    closedAt: z.string().min(1).nullable(),
+    expiresAt: z.string().min(1).nullable(),
+    sourceSyncedAt: z.string().min(1).nullable(),
+    alsoPostedOn: z.array(postingLinkSchema).max(20),
   })
   .strict();
 
@@ -169,6 +199,8 @@ export const jobDetailSchema = jobSummarySchema
     sourceUrl: httpsUrlSchema,
     applyUrl: httpUrlSchema.nullable(),
     snapshotVersion: z.string().min(1),
+    country: z.string().min(1).optional(),
+    lifecycle: jobLifecycleSchema.optional(),
   })
   .strict();
 
@@ -266,8 +298,11 @@ export const ipcErrorSchema = z.discriminatedUnion(
 export type CatalogStatus = z.infer<typeof catalogStatusSchema>;
 export type EmploymentType = z.infer<typeof employmentTypeSchema>;
 export type FilterOptions = z.infer<typeof filterOptionsSchema>;
-type IpcError = z.infer<typeof ipcErrorSchema>;
+export type IpcError = z.infer<typeof ipcErrorSchema>;
 export type JobDetail = z.infer<typeof jobDetailSchema>;
+export type JobLifecycle = z.infer<typeof jobLifecycleSchema>;
+export type JobStatus = z.infer<typeof jobStatusSchema>;
+export type Freshness = z.infer<typeof freshnessSchema>;
 export type JobId = z.infer<typeof jobIdSchema>;
 export type JobSearchPage = z.infer<typeof jobSearchPageSchema>;
 export type JobSummary = z.infer<typeof jobSummarySchema>;
@@ -292,6 +327,7 @@ const defaultSearchQuery: SearchQuery = {
   sources: [],
   sort: "relevance",
   limit: 40,
+  freshness: "open",
 };
 
 function asIpcError(error: unknown): IpcError {

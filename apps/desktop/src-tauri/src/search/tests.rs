@@ -55,6 +55,10 @@ pub(super) fn search_query() -> SearchQuery {
         sort: SearchSort::Relevance,
         limit: 2,
         cursor: None,
+        freshness: Default::default(),
+        posted_within_days: None,
+        companies: Vec::new(),
+        first_seen_after: None,
     }
 }
 
@@ -250,7 +254,7 @@ fn artifact_connection() -> Option<Connection> {
 fn filtered_ids(connection: &Connection, query: &SearchQuery) -> Vec<i64> {
     let query = validate_and_normalize(query).expect("filter query should normalize");
     let aliases = embedded_alias_maps().expect("embedded aliases should load");
-    let parts = build_query_parts(&query, aliases);
+    let parts = build_query_parts(&query, aliases, false);
     let sql = format!(
         "SELECT job.id {} {} ORDER BY job.id",
         parts.from, parts.where_clause
@@ -270,7 +274,7 @@ fn filtered_ids(connection: &Connection, query: &SearchQuery) -> Vec<i64> {
 fn query_plan(connection: &Connection, query: &SearchQuery) -> Vec<String> {
     let query = validate_and_normalize(query).expect("plan query should normalize");
     let aliases = embedded_alias_maps().expect("embedded aliases should load");
-    let parts = build_query_parts(&query, aliases);
+    let parts = build_query_parts(&query, aliases, false);
     let sql = format!(
         "EXPLAIN QUERY PLAN SELECT job.id {} {}",
         parts.from, parts.where_clause

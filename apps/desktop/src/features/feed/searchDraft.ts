@@ -1,6 +1,7 @@
 import { createSearchQuery } from "@/lib/catalog";
 import type {
   EmploymentType,
+  Freshness,
   RemoteMode,
   SearchQuery,
   SearchSort,
@@ -18,6 +19,8 @@ export interface SearchDraft {
   salaryKnownOnly: boolean;
   sources: readonly string[];
   sort: SearchSort;
+  freshness: Freshness;
+  postedWithinDays: number | undefined;
 }
 
 const emptySearchDraft: SearchDraft = {
@@ -31,9 +34,13 @@ const emptySearchDraft: SearchDraft = {
   salaryKnownOnly: false,
   sources: [],
   sort: "relevance",
+  freshness: "open",
+  postedWithinDays: undefined,
 };
 
 const emptyFilters: Omit<SearchDraft, "sort" | "text"> = {
+  freshness: "open",
+  postedWithinDays: undefined,
   skills: [],
   locations: [],
   remoteModes: [],
@@ -77,5 +84,7 @@ export function searchDraftToQuery(draft: SearchDraft): SearchQuery {
     salaryKnownOnly: draft.salaryKnownOnly,
     sources: normalizeValues(draft.sources),
     sort: draft.sort,
+    freshness: draft.freshness,
+    ...(draft.postedWithinDays === undefined ? {} : { postedWithinDays: draft.postedWithinDays }),
   });
 }

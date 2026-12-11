@@ -121,21 +121,7 @@ impl ToolExecutor {
 }
 
 pub(crate) fn summary(job: &JobDetail) -> JobSummary {
-    JobSummary {
-        id: job.id.clone(),
-        title: job.title.clone(),
-        company: job.company.clone(),
-        location_text: job.location_text.clone(),
-        remote_mode: job.remote_mode,
-        seniority: job.seniority,
-        salary_min: job.salary_min,
-        salary_max: job.salary_max,
-        salary_currency: job.salary_currency.clone(),
-        salary_period: job.salary_period.clone(),
-        posted_at: job.posted_at.clone(),
-        source: job.source.clone(),
-        attribution: job.attribution.clone(),
-    }
+    JobSummary::from(job)
 }
 
 fn snapshot(job: &JobDetail) -> EmmyJobSnapshot {
@@ -268,6 +254,10 @@ mod tests {
             sort: SearchSort::Relevance,
             limit: 8,
             cursor: None,
+            freshness: Default::default(),
+            posted_within_days: None,
+            companies: Vec::new(),
+            first_seen_after: None,
         }
     }
 

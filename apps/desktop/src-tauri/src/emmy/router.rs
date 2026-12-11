@@ -6,6 +6,7 @@ use std::{
 
 use serde_json::{json, Value};
 use tokio::time::timeout;
+use zeroize::Zeroizing;
 
 use super::{
     contracts::{
@@ -16,6 +17,11 @@ use super::{
 };
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Anthropic is only reached with the user's own key, so it gets a realistic timeout.
+const ANTHROPIC_TIMEOUT: Duration = Duration::from_secs(90);
+pub(crate) const ANTHROPIC_MODEL: &str = "claude-opus-5-5";
+const STUDIO_TIMEOUT: Duration = Duration::from_secs(45);
+const STUDIO_MAX_ATTEMPTS: usize = 4;
 const TRANSIENT_COOLDOWN: Duration = Duration::from_secs(10);
 const DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60 * 60);
@@ -153,7 +159,16 @@ impl ModelCandidate {
     }
 }
 
-const CANDIDATES: [ModelCandidate; 12] = [
+const CANDIDATES: [ModelCandidate; 13] = [
+    // A personal Anthropic key is used first; without one the candidate is skipped.
+    ModelCandidate {
+        provider: EmmyProvider::Anthropic,
+        model: ANTHROPIC_MODEL,
+        priority: 0,
+        simple: true,
+        tools: true,
+        comparison: true,
+    },
     ModelCandidate {
         provider: EmmyProvider::Openrouter,
         model: "inclusionai/ling-3.0-flash:free",
@@ -305,6 +320,28 @@ impl ProviderHealth {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StructuredOutput {
+    pub(crate) value: Value,
+    pub(crate) provider: EmmyProvider,
+    pub(crate) model: String,
+}
+
+/// Extracts one JSON object from a model reply, tolerating Markdown fences and
+/// short surrounding prose.
+pub(crate) fn parse_json_object(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if let Ok(value @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed) {
+        return Some(value);
+    }
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    (end > start)
+        .then(|| serde_json::from_str::<Value>(&trimmed[start..=end]).ok())
+        .flatten()
+        .filter(Value::is_object)
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RouterOutput {
     pub(crate) output: EmmyModelOutput,
     pub(crate) provider: EmmyProvider,
@@ -318,6 +355,15 @@ pub(crate) struct LlmRouter {
     response_schema: Arc<Value>,
     request_timeout: Duration,
 }
+
+/// Provider, model, endpoint override, key and per-attempt timeout.
+type StructuredAttempt = (
+    EmmyProvider,
+    String,
+    Option<String>,
+    Zeroizing<String>,
+    Duration,
+);
 
 impl LlmRouter {
     pub(crate) fn new(credentials: Arc<CredentialManager>) -> Result<Self, LlmError> {
@@ -403,6 +449,9 @@ impl LlmRouter {
                 response_schema: (*self.response_schema).clone(),
                 native_tools: false,
                 native_tool_required: false,
+                max_tokens: 1200,
+                enforce_schema: false,
+                effort: None,
             };
             let started = Instant::now();
             let attempt = match timeout(
@@ -480,10 +529,18 @@ impl LlmRouter {
                 response_schema: (*self.response_schema).clone(),
                 native_tools,
                 native_tool_required,
+                max_tokens: 1200,
+                enforce_schema: false,
+                effort: (candidate.provider == EmmyProvider::Anthropic).then_some("low"),
             };
             let started = Instant::now();
+            let attempt_timeout = if candidate.provider == EmmyProvider::Anthropic {
+                self.request_timeout.max(ANTHROPIC_TIMEOUT)
+            } else {
+                self.request_timeout
+            };
             let attempt = match timeout(
-                self.request_timeout,
+                attempt_timeout,
                 self.transport.complete(&request, key.as_str()),
             )
             .await
@@ -530,6 +587,139 @@ impl LlmRouter {
             }
         }
         Err(LlmError::Unavailable)
+    }
+
+    /// Structured generation for Emmy Studio tasks. Tries the custom API, then a
+    /// personal Anthropic key, then capable free models, and accepts the first
+    /// output that parses as JSON and passes `accept`.
+    pub(crate) async fn generate_structured<F>(
+        &self,
+        system_prompt: &str,
+        messages: &[ModelMessage],
+        schema: &Value,
+        max_tokens: u32,
+        accept: F,
+    ) -> Result<StructuredOutput, LlmError>
+    where
+        F: Fn(&Value) -> bool,
+    {
+        let now = Instant::now();
+        let health_snapshot = self
+            .health
+            .lock()
+            .map_err(|_| LlmError::Unavailable)?
+            .clone();
+        let mut attempts: Vec<StructuredAttempt> = Vec::new();
+        if let Some(custom) = self.credentials.custom_api()? {
+            attempts.push((
+                EmmyProvider::Custom,
+                custom.model.clone(),
+                Some(custom.base_url.clone()),
+                custom.key,
+                STUDIO_TIMEOUT,
+            ));
+        }
+        let mut candidates = CANDIDATES
+            .into_iter()
+            .filter(|candidate| candidate.supports(ModelCapability::Comparison))
+            .filter(|candidate| {
+                !health_snapshot
+                    .get(&(candidate.provider, candidate.model))
+                    .is_some_and(|health| health.in_cooldown(now))
+            })
+            .collect::<Vec<_>>();
+        candidates.sort_by(|left, right| {
+            let score = |candidate: &ModelCandidate| {
+                let priority = candidate.priority_for(ModelCapability::Comparison, false);
+                health_snapshot
+                    .get(&(candidate.provider, candidate.model))
+                    .map_or(f64::from(priority) * 100.0, |health| health.score(priority))
+            };
+            score(left).total_cmp(&score(right))
+        });
+        for candidate in candidates {
+            if let Some(key) = self.credentials.key_for(candidate.provider)? {
+                let limit = if candidate.provider == EmmyProvider::Anthropic {
+                    ANTHROPIC_TIMEOUT
+                } else {
+                    STUDIO_TIMEOUT
+                };
+                attempts.push((
+                    candidate.provider,
+                    candidate.model.to_owned(),
+                    None,
+                    key,
+                    limit,
+                ));
+            }
+        }
+        if attempts.is_empty() {
+            return Err(LlmError::Unavailable);
+        }
+        let mut last_error = LlmError::Unavailable;
+        for (index, (provider, model, base_url, key, limit)) in attempts.into_iter().enumerate() {
+            if index >= STUDIO_MAX_ATTEMPTS {
+                break;
+            }
+            let request = ProviderRequest {
+                provider,
+                model: model.clone(),
+                custom_base_url: base_url,
+                system_prompt: system_prompt.to_owned(),
+                messages: messages.to_vec(),
+                response_schema: schema.clone(),
+                native_tools: false,
+                native_tool_required: false,
+                max_tokens,
+                enforce_schema: provider == EmmyProvider::Anthropic,
+                effort: (provider == EmmyProvider::Anthropic).then_some("medium"),
+            };
+            let started = Instant::now();
+            let outcome =
+                match timeout(limit, self.transport.complete(&request, key.as_str())).await {
+                    Err(_) => Err(LlmError::Timeout),
+                    Ok(Err(error)) => Err(error),
+                    Ok(Ok(raw)) => parse_json_object(&raw)
+                        .filter(|value| accept(value))
+                        .ok_or(LlmError::Schema),
+                };
+            let candidate = CANDIDATES
+                .into_iter()
+                .find(|candidate| candidate.provider == provider && candidate.model == model);
+            match outcome {
+                Ok(value) => {
+                    eprintln!(
+                        "[emmy-studio] provider={} model={model} outcome=success latency_ms={}",
+                        provider.as_str(),
+                        started.elapsed().as_millis()
+                    );
+                    if let Some(candidate) = candidate {
+                        self.record_success(candidate, started.elapsed())?;
+                    }
+                    return Ok(StructuredOutput {
+                        value,
+                        provider,
+                        model,
+                    });
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[emmy-studio] provider={} model={model} outcome={} latency_ms={}",
+                        provider.as_str(),
+                        error_code(&error),
+                        started.elapsed().as_millis()
+                    );
+                    if let Some(candidate) = candidate {
+                        self.record_error(candidate, &error)?;
+                    }
+                    last_error = error;
+                }
+            }
+        }
+        Err(match last_error {
+            LlmError::Schema | LlmError::Timeout | LlmError::Transport => LlmError::Unavailable,
+            other => other,
+        })
     }
 
     fn record_success(&self, candidate: ModelCandidate, latency: Duration) -> Result<(), LlmError> {

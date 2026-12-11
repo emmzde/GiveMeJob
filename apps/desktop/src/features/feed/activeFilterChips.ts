@@ -6,7 +6,7 @@ import {
   remoteModeLabels,
   seniorityLabels,
 } from "@/features/feed/searchLabels";
-import { t } from "@/lib/i18n";
+import { t, tf } from "@/lib/i18n";
 
 interface ActiveFilterChip {
   id: string;
@@ -81,6 +81,20 @@ export function getActiveFilterChips(draft: SearchDraft): ActiveFilterChip[] {
       id: "salary:known",
       label: t("salaryKnownOnly"),
       remove: (current) => ({ ...current, salaryKnownOnly: false }),
+    });
+  }
+  if (draft.postedWithinDays !== undefined) {
+    chips.push({
+      id: "posted:within",
+      label: tf("postedWithinChip", { days: draft.postedWithinDays }),
+      remove: (current) => ({ ...current, postedWithinDays: undefined }),
+    });
+  }
+  if (draft.freshness !== "open") {
+    chips.push({
+      id: "freshness",
+      label: draft.freshness === "active" ? t("freshnessActive") : t("freshnessAll"),
+      remove: (current) => ({ ...current, freshness: "open" }),
     });
   }
   for (const source of draft.sources) {

@@ -1,304 +1,256 @@
-import {
-  BriefcaseBusiness,
-  ChartNoAxesColumnIncreasing,
-  ChevronDown,
-  CircleDollarSign,
-  ExternalLink,
-  MapPin,
-  Wifi,
-  X,
-} from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useMutation } from "@tanstack/react-query";
+import { Columns3, ExternalLink, FileText, Mail, MessagesSquare, X } from "lucide-react";
+import { useEffect } from "react";
 
 import { useAppUiStore } from "@/app/store/appUiStore";
+import { MAX_COMPARE } from "@/app/store/appUiStore";
+import { toast } from "@/app/store/toastStore";
 import { Button } from "@/components/ui/button";
 import { CompanyAvatar } from "@/components/ui/company-avatar";
-import {
-  employmentTypeLabels,
-  formatSourceLabel,
-  remoteModeLabels,
-  seniorityLabels,
-} from "@/features/feed/searchLabels";
-import {
-  formatSalaryRange,
-  normalizeJobTitle,
-  normalizeSkillLabel,
-} from "@/features/feed/jobPresentation";
+import { EmptyState } from "@/components/ui/controls";
+import { TrackButton } from "@/features/board/TrackButton";
+import { freshnessDot } from "@/features/feed/components/Feed";
+import { formatSalaryRange, normalizeJobTitle, normalizeSkillLabel } from "@/features/feed/jobPresentation";
+import { employmentTypeLabels, formatSourceLabel, remoteModeLabels, seniorityLabels } from "@/features/feed/searchLabels";
 import { JobDescription } from "@/features/job/components/JobDescription";
 import { useJobDetail } from "@/features/job/hooks/useJobDetail";
-import { MatchBreakdownCard } from "@/features/match/MatchBreakdownCard";
+import { MatchSection } from "@/features/match/MatchSection";
 import { useJobMatch } from "@/features/match/hooks";
-import { ShortlistButton } from "@/features/shortlist/ShortlistButton";
 import { openOriginalJob } from "@/lib/catalog";
-import type { JobId, JobSummary } from "@/lib/catalog";
-import { isEditableTarget } from "@/lib/keyboard";
+import type { JobDetail as JobDetailData, JobId, JobSummary } from "@/lib/catalog";
+import { formatDate, formatRelative, formatUsdYear } from "@/lib/format";
 import { t } from "@/lib/i18n";
+import { isEditableTarget } from "@/lib/keyboard";
 
-interface JobDetailProps {
-  dataVisible: boolean;
-  selectedJob: JobSummary | null;
-  isInitialSearchLoading: boolean;
-  hasSearchError: boolean;
-  onClose(): void;
-}
-
-function JobDetailSkeleton() {
+function Lifecycle({ job }: { job: JobDetailData }) {
+  const lifecycle = job.lifecycle;
+  const dot = freshnessDot({ status: lifecycle?.status, postedAt: job.postedAt });
   return (
-    <div aria-hidden="true" className="space-y-4" data-testid="initial-detail-skeleton">
-      <div className="h-3 w-1/3 animate-pulse rounded-[var(--radius-sm)] bg-[var(--bg-active)]" />
-      <div className="h-6 w-3/4 animate-pulse rounded-[var(--radius-sm)] bg-[var(--bg-active)]" />
-      <div className="h-4 w-1/2 animate-pulse rounded-[var(--radius-sm)] bg-[var(--bg-active)]" />
-    </div>
+    <dl className="kv">
+      <dt>{t("vacancyStatus")}</dt>
+      <dd className="flex items-center gap-1.5">
+        <span className={`dot ${dot.tone}`} aria-hidden="true" />
+        {dot.label}
+      </dd>
+      <dt>{t("posted")}</dt>
+      <dd>{formatDate(job.postedAt) ?? t("unknown")}</dd>
+      {lifecycle ? (
+        <>
+          <dt>{t("firstSeen")}</dt>
+          <dd>{formatDate(lifecycle.firstSeenAt)}</dd>
+          <dt>{t("lastConfirmed")}</dt>
+          <dd>
+            {lifecycle.lastSeenAt
+              ? (formatRelative(lifecycle.lastSeenAt) ?? formatDate(lifecycle.lastSeenAt))
+              : lifecycle.origin === "seed"
+                ? t("confirmedBySnapshot")
+                : t("unknown")}
+          </dd>
+          {lifecycle.closedAt ? (
+            <>
+              <dt>{t("closedOn")}</dt>
+              <dd>{formatDate(lifecycle.closedAt)}</dd>
+            </>
+          ) : null}
+        </>
+      ) : null}
+      <dt>{t("source")}</dt>
+      <dd>
+        {formatSourceLabel(job.source)}
+        <span className="faint"> · {job.attribution}</span>
+        {lifecycle?.sourceSyncedAt ? (
+          <span className="faint">
+            {" "}
+            · {t("sourceSynced")} {formatRelative(lifecycle.sourceSyncedAt)}
+          </span>
+        ) : null}
+      </dd>
+      {lifecycle && lifecycle.alsoPostedOn.length > 0 ? (
+        <>
+          <dt>{t("alsoPostedOn")}</dt>
+          <dd>{lifecycle.alsoPostedOn.map((link) => formatSourceLabel(link.source)).join(", ")}</dd>
+        </>
+      ) : null}
+    </dl>
   );
 }
 
-export function JobDetail({
-  dataVisible,
-  selectedJob,
-  isInitialSearchLoading,
-  hasSearchError,
-  onClose,
-}: JobDetailProps) {
-  const selectedId = useAppUiStore((state) => state.selectedId);
-  const screen = useAppUiStore((state) => state.screen);
-  const setScreen = useAppUiStore((state) => state.setScreen);
-  const detail = useJobDetail(selectedId);
-  const match = useJobMatch(selectedId);
-  const [isOpeningOriginal, setIsOpeningOriginal] = useState(false);
-  const [originalLinkError, setOriginalLinkError] = useState<string | null>(null);
-  const openingOriginalFor = useRef<JobId | null>(null);
-
-  const openSelectedOriginal = useCallback(async () => {
-    if (detail.data === undefined || isOpeningOriginal) return;
-    const id = detail.data.id;
-    openingOriginalFor.current = id;
-    setIsOpeningOriginal(true);
-    setOriginalLinkError(null);
-    try {
-      await openOriginalJob(id);
-    } catch {
-      if (openingOriginalFor.current === id) setOriginalLinkError(t("originalOpenError"));
-    } finally {
-      if (openingOriginalFor.current === id) {
-        openingOriginalFor.current = null;
-        setIsOpeningOriginal(false);
-      }
-    }
-  }, [detail.data, isOpeningOriginal]);
+export function JobDetail({ jobId, onClose, active }: { jobId: JobId | null; onClose(): void; active: boolean }) {
+  const detail = useJobDetail(jobId);
+  const match = useJobMatch(jobId);
+  const compareIds = useAppUiStore((state) => state.compareIds);
+  const toggleCompare = useAppUiStore((state) => state.toggleCompare);
+  const openStudio = useAppUiStore((state) => state.openStudio);
+  const openOriginal = useMutation({
+    mutationFn: (id: JobId) => openOriginalJob(id),
+    onError: () => toast(t("openOriginalError"), { tone: "bad" }),
+  });
+  const compared = jobId !== null && compareIds.includes(jobId);
 
   useEffect(() => {
-    function handleOriginalShortcut(event: KeyboardEvent) {
-      if (
-        screen === "search" &&
-        event.ctrlKey &&
-        !event.altKey &&
-        !event.metaKey &&
-        event.key === "Enter" &&
-        detail.data !== undefined &&
-        !isEditableTarget(event.target)
-      ) {
+    if (!active || jobId === null) return;
+    const id = jobId;
+    function onKey(event: KeyboardEvent): void {
+      if (event.ctrlKey || event.altKey || event.metaKey || isEditableTarget(event.target)) return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"], [role="menu"]')) return;
+      const key = event.key.toLocaleLowerCase("en-US");
+      if (key === "o") {
         event.preventDefault();
-        void openSelectedOriginal();
+        openOriginal.mutate(id);
+      } else if (key === "c") {
+        event.preventDefault();
+        toggleCompare(id);
+      } else if (key === "escape") {
+        onClose();
       }
     }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [active, jobId, onClose, openOriginal, toggleCompare]);
 
-    window.addEventListener("keydown", handleOriginalShortcut);
-    return () => window.removeEventListener("keydown", handleOriginalShortcut);
-  }, [detail.data, openSelectedOriginal, screen]);
+  if (jobId === null) {
+    return (
+      <aside aria-label={t("jobDetails")} className="jobs-detail">
+        <EmptyState icon={<FileText aria-hidden="true" />} title={t("detailEmptyTitle")}>
+          {t("detailEmptyHint")}
+        </EmptyState>
+      </aside>
+    );
+  }
 
-  const isLoading = isInitialSearchLoading || (selectedId !== null && detail.isPending);
-  const salary = detail.data ? formatSalaryRange(detail.data) : null;
+  const job = detail.data;
+  const salary = job ? formatSalaryRange(job) : null;
 
   return (
-    <aside
-      aria-hidden={!dataVisible}
-      className="detail-panel scroll-region min-h-0 min-w-0 overflow-y-auto bg-[var(--panel-card)]"
-      data-visible={dataVisible ? "true" : "false"}
-      inert={!dataVisible}
-    >
-      {isLoading ? <div className="p-4"><JobDetailSkeleton /></div> : null}
-      {!isLoading && detail.data ? (
-        <article>
-          <header className="border-b border-[var(--border)] bg-[var(--bg-secondary)] px-4 py-3">
-            <div className="flex items-start gap-3">
-              <CompanyAvatar className="job-detail-company-avatar" name={detail.data.company} />
-              <div className="min-w-0">
-                <p className="truncate text-xs font-medium text-[var(--text-secondary)]">
-                  {detail.data.company}
-                </p>
-                <h2 className="mt-1 text-[18px] font-semibold leading-[1.25] tracking-[-0.02em]">
-                  {normalizeJobTitle(detail.data.title)}
-                </h2>
-              </div>
-              <div className="ml-auto flex shrink-0 items-center gap-1">
-                <ShortlistButton compact jobId={detail.data.id} />
-                <Button
-                  aria-label={t("closeDetails")}
-                  className="size-8 shrink-0 px-0"
-                  onClick={onClose}
-                  type="button"
-                  variant="ghost"
-                >
-                  <X aria-hidden="true" className="size-4" />
-                </Button>
-              </div>
-            </div>
-            <div className="mt-3 flex flex-wrap gap-1 text-[11px] font-medium text-[var(--text-secondary)]">
-              {detail.data.locationText ? (
-                <span className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--panel-card)] px-2 py-0.5">
-                  <MapPin aria-hidden="true" className="size-4" />
-                  {detail.data.locationText}
-                </span>
-              ) : null}
-              {detail.data.remoteMode ? (
-                <span className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--panel-card)] px-2 py-0.5">
-                  <Wifi aria-hidden="true" className="size-4" />
-                  {remoteModeLabels[detail.data.remoteMode]}
-                </span>
-              ) : null}
-              {detail.data.seniority ? (
-                <span className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--panel-card)] px-2 py-0.5">
-                  <ChartNoAxesColumnIncreasing aria-hidden="true" className="size-4" />
-                  {seniorityLabels[detail.data.seniority]}
-                </span>
-              ) : null}
-              {detail.data.employmentType ? (
-                <span className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--panel-card)] px-2 py-0.5">
-                  <BriefcaseBusiness aria-hidden="true" className="size-4" />
-                  {employmentTypeLabels[detail.data.employmentType]}
-                </span>
-              ) : null}
-              {salary ? (
-                <span className="ui-mono inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--panel-card)] px-2 py-0.5 text-[10px]">
-                  <CircleDollarSign aria-hidden="true" className="size-4" />
-                  {salary}
-                </span>
-              ) : null}
-            </div>
-            <div className="mt-3 flex flex-wrap items-center gap-2">
-              <Button
-                aria-describedby="original-link-description"
-                className="job-original-button"
-                disabled={isOpeningOriginal}
-                onClick={() => void openSelectedOriginal()}
-                type="button"
-                variant="default"
-              >
-                <ExternalLink aria-hidden="true" className="size-4" />
-                {isOpeningOriginal ? t("openingOriginal") : t("openOriginal")}
+    <aside aria-label={t("jobDetails")} className="jobs-detail">
+      <div className="detail-scroll">
+        {detail.isPending ? (
+          <div className="grid gap-3 p-5" role="status" aria-label={t("detailLoading")}>
+            <span className="skeleton h-6 w-3/4" />
+            <span className="skeleton h-4 w-1/3" />
+            <span className="skeleton h-24" />
+          </div>
+        ) : detail.isError || !job ? (
+          <EmptyState
+            actions={
+              <Button onClick={() => void detail.refetch()} size="sm">
+                {t("retry")}
               </Button>
-              <span className="sr-only" id="original-link-description">
-                {t("originalLinkDescription")}
-              </span>
-              {originalLinkError ? (
-                <p
-                  aria-live="assertive"
-                  className="w-full rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--panel-card)] px-3 py-2 text-xs"
-                  role="alert"
-                >
-                  {originalLinkError}
-                </p>
-              ) : null}
-            </div>
-          </header>
-
-          <div className="px-4 pb-4">
-            {!match.hasProfile ? (
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] py-3 text-xs text-[var(--text-secondary)]">
-                <span>{t("matchUnavailable")}</span>
-                <Button aria-label={t("openProfileForMatch")} onClick={() => setScreen("profile")} type="button" variant="outline">
-                  {t("openProfileForMatch")}
+            }
+            title={t("detailError")}
+          >
+            {t("detailErrorHint")}
+          </EmptyState>
+        ) : (
+          <>
+            <header className="detail-head">
+              <div className="detail-titleline">
+                <CompanyAvatar name={job.company} size="lg" />
+                <div className="grid min-w-0 flex-1 gap-1">
+                  <h2 className="detail-title">{normalizeJobTitle(job.title)}</h2>
+                  <span className="detail-company">
+                    {job.company}
+                    {job.locationText ? <span className="faint"> · {job.locationText}</span> : null}
+                  </span>
+                </div>
+                <Button aria-label={t("closeDetails")} icon onClick={onClose} size="sm" variant="ghost">
+                  <X aria-hidden="true" />
                 </Button>
               </div>
-            ) : null}
-            {match.hasProfile && match.isPending ? (
-              <div aria-label={t("matchLoading")} className="mt-6 h-28 animate-pulse rounded-[var(--radius-md)] bg-[var(--surface-1)]" role="status" />
-            ) : null}
-            {match.hasProfile && match.isError ? (
-              <p className="alert-card mt-5" role="alert">{t("matchError")}</p>
-            ) : null}
-            {match.data ? <MatchBreakdownCard breakdown={match.data} /> : null}
-          </div>
-
-          {detail.data.skills.length > 0 ? (
-            <section className="border-t border-[var(--border)] px-4 py-4" aria-labelledby="job-skills-heading">
-              <h3 className="detail-section-label text-xs font-semibold" id="job-skills-heading">
-                {t("skills")}
-              </h3>
-              <ul className="mt-2 flex flex-wrap gap-1.5">
-                {detail.data.skills.map((skill) => (
-                  <li
-                    className="rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg-secondary)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]"
-                    key={skill}
-                  >
-                    {normalizeSkillLabel(skill)}
-                  </li>
-                ))}
-              </ul>
+              {job.lifecycle?.status === "closed" ? (
+                <div className="callout callout-bad">
+                  <span>{t("jobClosedNotice")}</span>
+                </div>
+              ) : job.lifecycle?.status === "stale" ? (
+                <div className="callout callout-warn">
+                  <span>{t("jobStaleNotice")}</span>
+                </div>
+              ) : null}
+              <div className="detail-actions">
+                <TrackButton jobId={job.id} />
+                <Button
+                  aria-keyshortcuts="O"
+                  disabled={openOriginal.isPending}
+                  onClick={() => openOriginal.mutate(job.id)}
+                >
+                  <ExternalLink aria-hidden="true" />
+                  {openOriginal.isPending ? t("openingOriginal") : t("openOriginal")}
+                </Button>
+                <Button
+                  aria-keyshortcuts="C"
+                  aria-pressed={compared}
+                  data-pressed={compared}
+                  disabled={!compared && compareIds.length >= MAX_COMPARE}
+                  onClick={() => toggleCompare(job.id)}
+                  title={t("compareHint")}
+                >
+                  <Columns3 aria-hidden="true" />
+                  {compared ? t("inComparison") : t("compare")}
+                </Button>
+              </div>
+              <div className="detail-actions">
+                <Button onClick={() => openStudio("tailor", job.id)} size="sm" variant="emmy">
+                  <FileText aria-hidden="true" />
+                  {t("studioTailorShort")}
+                </Button>
+                <Button onClick={() => openStudio("letter", job.id)} size="sm" variant="emmy">
+                  <Mail aria-hidden="true" />
+                  {t("studioLetterShort")}
+                </Button>
+                <Button onClick={() => openStudio("interview", job.id)} size="sm" variant="emmy">
+                  <MessagesSquare aria-hidden="true" />
+                  {t("studioInterviewShort")}
+                </Button>
+              </div>
+            </header>
+            <section className="detail-section" aria-label={t("jobFacts")}>
+              <dl className="kv">
+                <dt>{t("salary")}</dt>
+                <dd>
+                  {salary ?? t("salaryNotSpecified")}
+                  {job.salaryUsdYear && job.salaryCurrency !== "USD" ? (
+                    <span className="faint"> · ≈ {formatUsdYear(job.salaryUsdYear)} {t("perYearUsd")}</span>
+                  ) : null}
+                </dd>
+                <dt>{t("workMode")}</dt>
+                <dd>{job.remoteMode ? remoteModeLabels[job.remoteMode] : t("unknown")}</dd>
+                <dt>{t("seniority")}</dt>
+                <dd>{job.seniority ? seniorityLabels[job.seniority] : t("unknown")}</dd>
+                <dt>{t("employment")}</dt>
+                <dd>{job.employmentType ? employmentTypeLabels[job.employmentType] : t("unknown")}</dd>
+              </dl>
             </section>
-          ) : null}
-
-          <section
-            aria-labelledby="job-description-heading"
-            className="border-t border-[var(--border)] px-4 py-4"
-          >
-            <h3 className="detail-section-label text-xs font-semibold" id="job-description-heading">
-              {t("description")}
-            </h3>
-            <JobDescription description={detail.data.description} />
-          </section>
-
-          <details className="group border-t border-[var(--border)] px-4 py-3 text-xs text-[var(--text-secondary)]">
-            <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded-[var(--radius-sm)] py-1 font-medium hover:text-[var(--text)]">
-              <ChevronDown
-                aria-hidden="true"
-                className="size-4 transition-transform group-open:rotate-180"
-              />
-              {t("technicalDetails")}
-            </summary>
-            <dl className="mt-2 space-y-2 border-t border-[var(--border)] pt-3">
-              <div className="flex justify-between gap-4">
-                <dt>{t("source")}</dt>
-                <dd className="text-right text-[var(--text)]">
-                  {formatSourceLabel(detail.data.source)}
-                </dd>
-              </div>
-              <div className="flex justify-between gap-4">
-                <dt>{t("attribution")}</dt>
-                <dd className="text-right text-[var(--text)]">{detail.data.attribution}</dd>
-              </div>
-              <div className="flex justify-between gap-4">
-                <dt>{t("snapshotVersion")}</dt>
-                <dd className="text-right text-[var(--text)]">
-                  {detail.data.snapshotVersion}
-                </dd>
-              </div>
-            </dl>
-          </details>
-        </article>
-      ) : null}
-      {!isLoading && detail.isError && selectedJob ? (
-        <article className="p-4">
-          <div className="flex items-start gap-3">
-            <div>
-              <p className="text-sm font-medium">{selectedJob.company}</p>
-              <h2 className="mt-1 text-[18px] font-semibold tracking-[-0.025em]">
-                {normalizeJobTitle(selectedJob.title)}
-              </h2>
-            </div>
-          </div>
-          <p
-            aria-live="assertive"
-            className="mt-5 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--bg-secondary)] px-3 py-2 text-sm"
-            role="alert"
-          >
-            {t("detailLoadError")}
-          </p>
-        </article>
-      ) : null}
-      {!isLoading && selectedId === null && !hasSearchError ? (
-        <p className="p-4 text-xs text-[var(--text-secondary)]">{t("selectJob")}</p>
-      ) : null}
+            <MatchSection
+              breakdown={match.data}
+              hasProfile={match.hasProfile}
+              isError={match.isError}
+              isLoading={match.isPending}
+            />
+            {job.skills.length > 0 ? (
+              <section className="detail-section" aria-label={t("jobSkills")}>
+                <h3>{t("jobSkills")}</h3>
+                <div className="chips">
+                  {job.skills.map((skill) => (
+                    <span className="chip" key={skill}>
+                      <span>{normalizeSkillLabel(skill)}</span>
+                    </span>
+                  ))}
+                </div>
+              </section>
+            ) : null}
+            <section className="detail-section" aria-label={t("freshnessAndSource")}>
+              <h3>{t("freshnessAndSource")}</h3>
+              <Lifecycle job={job} />
+            </section>
+            <section className="detail-section" aria-label={t("description")}>
+              <h3>{t("description")}</h3>
+              {job.description.trim() ? <JobDescription description={job.description} /> : <p className="faint m-0">{t("noDescription")}</p>}
+            </section>
+          </>
+        )}
+      </div>
     </aside>
   );
 }
+
+export type { JobSummary };

@@ -44,7 +44,7 @@ pub(super) enum CursorPosition {
 }
 
 pub(super) fn query_fingerprint(request: &SearchQuery) -> Result<String, IpcError> {
-    let canonical = serde_json::json!({
+    let mut canonical = serde_json::json!({
         "text": normalize_search_text(&request.text),
         "skills": normalize_filter_values(&request.skills),
         "locations": normalize_filter_values(&request.locations),
@@ -56,6 +56,27 @@ pub(super) fn query_fingerprint(request: &SearchQuery) -> Result<String, IpcErro
         "sources": normalize_filter_values(&request.sources),
         "sort": request.sort,
     });
+    // Newer filters only join the fingerprint when used, so v1 cursors stay stable.
+    if let Some(object) = canonical.as_object_mut() {
+        if request.freshness != super::dto::Freshness::Open {
+            object.insert(
+                "freshness".to_owned(),
+                serde_json::json!(request.freshness.as_str()),
+            );
+        }
+        if let Some(days) = request.posted_within_days {
+            object.insert("postedWithinDays".to_owned(), serde_json::json!(days));
+        }
+        if !request.companies.is_empty() {
+            object.insert(
+                "companies".to_owned(),
+                serde_json::json!(normalize_filter_values(&request.companies)),
+            );
+        }
+        if let Some(after) = request.first_seen_after.as_ref() {
+            object.insert("firstSeenAfter".to_owned(), serde_json::json!(after));
+        }
+    }
     let bytes = serde_json::to_vec(&canonical).map_err(|_| IpcError::Internal)?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }

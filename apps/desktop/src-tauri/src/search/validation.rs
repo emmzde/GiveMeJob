@@ -42,6 +42,11 @@ pub(super) fn validate_and_normalize(request: &SearchQuery) -> Result<SearchQuer
     normalized.skills = normalize_filter_values(&request.skills);
     normalized.locations = normalize_filter_values(&request.locations);
     normalized.sources = normalize_filter_values(&request.sources);
+    normalized.companies = normalize_filter_values(&request.companies);
+    normalized.first_seen_after = request
+        .first_seen_after
+        .as_deref()
+        .and_then(crate::timeutil::normalize_iso);
     normalized.remote_modes =
         sorted_unique(&request.remote_modes, |value: &RemoteMode| value.as_str());
     normalized.seniorities =
@@ -62,6 +67,20 @@ fn validate_query(request: &SearchQuery) -> Result<(), IpcError> {
     validate_text_filters(&request.skills, MAX_SKILL_FILTERS)?;
     validate_text_filters(&request.locations, MAX_LOCATION_FILTERS)?;
     validate_text_filters(&request.sources, MAX_SOURCE_FILTERS)?;
+    validate_text_filters(&request.companies, MAX_SOURCE_FILTERS)?;
+    if request
+        .posted_within_days
+        .is_some_and(|days| !(1..=3650).contains(&days))
+    {
+        return Err(IpcError::InvalidQuery);
+    }
+    if request
+        .first_seen_after
+        .as_deref()
+        .is_some_and(|value| crate::timeutil::parse_iso8601(value).is_none())
+    {
+        return Err(IpcError::InvalidQuery);
+    }
     if request.remote_modes.len() > 3
         || request.seniorities.len() > 10
         || request.employment_types.len() > 7

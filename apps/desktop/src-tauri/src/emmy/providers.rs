@@ -10,6 +10,8 @@ const GROQ_ENDPOINT: &str = "https://api.groq.com/openai/v1/chat/completions";
 const GEMINI_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 const OPENROUTER_ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions";
 const CEREBRAS_ENDPOINT: &str = "https://api.cerebras.ai/v1/chat/completions";
+const ANTHROPIC_ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
+const ANTHROPIC_VERSION: &str = "2026-10-21";
 const MAX_PROVIDER_RESPONSE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +37,12 @@ pub(crate) struct ProviderRequest {
     pub(crate) response_schema: Value,
     pub(crate) native_tools: bool,
     pub(crate) native_tool_required: bool,
+    /// Output token ceiling for this request.
+    pub(crate) max_tokens: u32,
+    /// Ask providers that support it to enforce `response_schema` natively.
+    pub(crate) enforce_schema: bool,
+    /// Reasoning effort for providers that support it (Anthropic): "low" | "medium" | "high".
+    pub(crate) effort: Option<&'static str>,
 }
 
 pub(crate) type ProviderFuture<'a> =
@@ -53,7 +61,7 @@ pub(crate) struct HttpProviderTransport {
 impl HttpProviderTransport {
     pub(crate) fn new() -> Result<Self, LlmError> {
         let client = Client::builder()
-            .user_agent("GiveMeJob!/0.1.0")
+            .user_agent(concat!("GiveMeJob!/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|_| LlmError::Unavailable)?;
         Ok(Self { client })
@@ -83,6 +91,25 @@ impl HttpProviderTransport {
         let response = builder.send().await.map_err(map_reqwest_error)?;
         let response = checked_response(response).await?;
         parse_openai_response(&response)
+    }
+
+    async fn anthropic(
+        &self,
+        request: &ProviderRequest,
+        api_key: &str,
+    ) -> Result<String, LlmError> {
+        let body = anthropic_body(request)?;
+        let response = self
+            .client
+            .post(ANTHROPIC_ENDPOINT)
+            .header("x-api-key", api_key)
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .json(&body)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let response = checked_response(response).await?;
+        parse_anthropic_response(&response)
     }
 
     async fn gemini(&self, request: &ProviderRequest, api_key: &str) -> Result<String, LlmError> {
@@ -125,7 +152,7 @@ fn openai_output_mode(provider: EmmyProvider, model: &str) -> Result<OpenAiOutpu
         EmmyProvider::Groq => Ok(OpenAiOutputMode::JsonObject),
         EmmyProvider::Openrouter => Ok(OpenAiOutputMode::PromptSchema),
         EmmyProvider::Cerebras => Ok(OpenAiOutputMode::StrictJsonSchema),
-        EmmyProvider::Gemini => Err(LlmError::Unavailable),
+        EmmyProvider::Gemini | EmmyProvider::Anthropic => Err(LlmError::Unavailable),
         EmmyProvider::Custom => Ok(OpenAiOutputMode::PromptSchema),
     }
 }
@@ -185,9 +212,9 @@ fn openai_body(request: &ProviderRequest) -> Result<Value, LlmError> {
         request.provider,
         EmmyProvider::Openrouter | EmmyProvider::Custom
     ) {
-        body["max_tokens"] = json!(1200);
+        body["max_tokens"] = json!(request.max_tokens);
     } else {
-        body["max_completion_tokens"] = json!(1200);
+        body["max_completion_tokens"] = json!(request.max_tokens);
     }
     if let Some(response_format) = response_format {
         body["response_format"] = response_format;
@@ -342,7 +369,7 @@ fn gemini_body(request: &ProviderRequest) -> Value {
         },
         "contents": contents,
         "generationConfig": {
-            "maxOutputTokens": 1200,
+            "maxOutputTokens": request.max_tokens,
             "responseMimeType": "application/json",
             "responseJsonSchema": request.response_schema,
         }
@@ -354,7 +381,110 @@ fn openai_endpoint(provider: EmmyProvider) -> Result<&'static str, LlmError> {
         EmmyProvider::Groq => Ok(GROQ_ENDPOINT),
         EmmyProvider::Openrouter => Ok(OPENROUTER_ENDPOINT),
         EmmyProvider::Cerebras => Ok(CEREBRAS_ENDPOINT),
-        EmmyProvider::Gemini | EmmyProvider::Custom => Err(LlmError::Unavailable),
+        EmmyProvider::Gemini | EmmyProvider::Anthropic | EmmyProvider::Custom => {
+            Err(LlmError::Unavailable)
+        }
+    }
+}
+
+/// Anthropic Messages API body. Thinking is left at the model default (adaptive on
+/// current models); sampling parameters are not sent because API version
+/// 2026-10-21 rejects them. JSON comes from `output_config.format` when the
+/// caller asks for enforcement, otherwise from the schema in the system prompt.
+fn anthropic_body(request: &ProviderRequest) -> Result<Value, LlmError> {
+    let schema = serde_json::to_string(&request.response_schema).map_err(|_| LlmError::Schema)?;
+    let system = if request.enforce_schema {
+        request.system_prompt.clone()
+    } else {
+        format!(
+            "{}\n\nReturn only one JSON object matching this exact JSON Schema, with no surrounding text:\n{schema}",
+            request.system_prompt
+        )
+    };
+    // The API expects alternating roles starting with the user; merge neighbours.
+    let mut messages: Vec<Value> = Vec::new();
+    for message in &request.messages {
+        let role = if message.role == ModelMessageRole::Assistant {
+            "assistant"
+        } else {
+            "user"
+        };
+        match messages.last_mut() {
+            Some(last) if last["role"] == role => {
+                let merged = format!(
+                    "{}\n\n{}",
+                    last["content"].as_str().unwrap_or_default(),
+                    message.content
+                );
+                last["content"] = json!(merged);
+            }
+            _ => messages.push(json!({ "role": role, "content": message.content })),
+        }
+    }
+    if messages
+        .first()
+        .is_some_and(|first| first["role"] != "user")
+    {
+        messages.insert(0, json!({ "role": "user", "content": "Continue." }));
+    }
+    let mut output_config = serde_json::Map::new();
+    if let Some(effort) = request.effort {
+        output_config.insert("effort".to_owned(), json!(effort));
+    }
+    if request.enforce_schema {
+        output_config.insert(
+            "format".to_owned(),
+            json!({ "type": "json_schema", "schema": request.response_schema }),
+        );
+    }
+    let mut body = json!({
+        "model": request.model,
+        "max_tokens": request.max_tokens,
+        "system": system,
+        "messages": messages,
+    });
+    if !output_config.is_empty() {
+        body["output_config"] = Value::Object(output_config);
+    }
+    Ok(body)
+}
+
+#[derive(Deserialize)]
+struct AnthropicEnvelope {
+    #[serde(default)]
+    content: Vec<AnthropicBlock>,
+    #[serde(default)]
+    stop_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicBlock {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+fn parse_anthropic_response(response: &[u8]) -> Result<String, LlmError> {
+    let envelope =
+        serde_json::from_slice::<AnthropicEnvelope>(response).map_err(|_| LlmError::Schema)?;
+    match envelope.stop_reason.as_deref() {
+        // A refusal or a truncated answer is never shown as a result.
+        Some("refusal") => return Err(LlmError::Unavailable),
+        Some("max_tokens") => return Err(LlmError::Schema),
+        _ => {}
+    }
+    let text = envelope
+        .content
+        .into_iter()
+        .filter(|block| block.kind == "text")
+        .filter_map(|block| block.text)
+        .collect::<Vec<_>>()
+        .join("");
+    if text.trim().is_empty() {
+        Err(LlmError::Schema)
+    } else {
+        Ok(text)
     }
 }
 
@@ -384,6 +514,7 @@ impl ProviderTransport for HttpProviderTransport {
                 | EmmyProvider::Cerebras
                 | EmmyProvider::Custom => self.openai_compatible(request, api_key).await,
                 EmmyProvider::Gemini => self.gemini(request, api_key).await,
+                EmmyProvider::Anthropic => self.anthropic(request, api_key).await,
             }
         })
     }
@@ -538,6 +669,9 @@ mod tests {
             }),
             native_tools: false,
             native_tool_required: false,
+            max_tokens: 1200,
+            enforce_schema: false,
+            effort: None,
         }
     }
 

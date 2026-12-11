@@ -17,7 +17,10 @@ use sha2::{Digest, Sha256};
 use tauri::{path::BaseDirectory, App, AppHandle, Emitter, Manager};
 use tempfile::{Builder as TempFileBuilder, NamedTempFile};
 
-use crate::ipc::IpcError;
+use crate::{
+    ipc::IpcError,
+    library::{self, LibraryFailure, LIBRARY_CATALOG_VERSION},
+};
 
 const CATALOG_MANIFEST_JSON: &str = include_str!("../../../../config/catalog-manifest.json");
 const CATALOG_STATUS_EVENT: &str = "catalog://status";
@@ -121,6 +124,7 @@ pub(crate) enum CatalogStage {
     Activating,
     Opening,
     CleaningUp,
+    BuildingLibrary,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -144,6 +148,7 @@ pub(crate) struct CatalogHandle {
 #[derive(Debug, Clone)]
 struct CatalogPaths {
     root: PathBuf,
+    library: PathBuf,
     destination: PathBuf,
     previous: PathBuf,
     seal: PathBuf,
@@ -278,7 +283,7 @@ impl CatalogManager {
             let progress = move |state, stage, value| {
                 progress_manager.update_progress(state, stage, value, &progress_manifest);
             };
-            run_catalog_lifecycle(
+            run_library_lifecycle(
                 &worker_manifest,
                 &paths,
                 debug_catalog.as_deref(),
@@ -291,8 +296,8 @@ impl CatalogManager {
 
         self.inner.operation_active.store(false, Ordering::Release);
         match worker {
-            Ok(Ok(handle)) => {
-                self.finish_ready(handle, &manifest);
+            Ok(Ok((handle, visible_jobs))) => {
+                self.finish_ready(handle, &manifest, visible_jobs);
                 Ok(self.status())
             }
             Ok(Err(failure)) => {
@@ -342,8 +347,23 @@ impl CatalogManager {
         self.emit_status(&status);
     }
 
-    fn finish_ready(&self, handle: CatalogHandle, manifest: &CatalogManifest) {
-        let status = lifecycle_status(CatalogStatusKind::Ready, None, 100, Some(manifest), None);
+    /// Updates the visible vacancy count after a sync changed the library.
+    pub(crate) fn set_visible_jobs(&self, total: u64) {
+        let status = {
+            let mut runtime = self.runtime();
+            if runtime.status.state != CatalogStatusKind::Ready {
+                return;
+            }
+            runtime.status.total_jobs = total;
+            runtime.status.clone()
+        };
+        self.emit_status(&status);
+    }
+
+    fn finish_ready(&self, handle: CatalogHandle, manifest: &CatalogManifest, visible_jobs: u64) {
+        let mut status =
+            lifecycle_status(CatalogStatusKind::Ready, None, 100, Some(manifest), None);
+        status.total_jobs = visible_jobs;
         self.replace_runtime(RuntimeState {
             handle: Some(handle),
             unavailable_error: None,
@@ -404,6 +424,7 @@ impl CatalogPaths {
             previous: destination.with_extension("sqlite.previous"),
             seal: destination.with_extension("sqlite.seal.json"),
             lock: root.join("catalog-install.lock"),
+            library: library::library_path(&root),
             root,
             destination,
             archive,
@@ -417,6 +438,7 @@ impl CatalogPaths {
             previous: destination.with_extension("sqlite.previous"),
             seal: destination.with_extension("sqlite.seal.json"),
             lock: root.join("catalog-install.lock"),
+            library: library::library_path(root),
             root: root.to_path_buf(),
             destination,
             archive,
@@ -552,6 +574,82 @@ pub(crate) fn readonly_connection(path: &Path) -> Result<Connection, IpcError> {
 }
 
 type ProgressCallback<'a> = dyn Fn(CatalogStatusKind, CatalogStage, u8) + Send + Sync + 'a;
+
+fn scale_progress(value: u8, start: u8, end: u8) -> u8 {
+    let scaled = u16::from(start) + u16::from(value.min(100)) * u16::from(end - start) / 100;
+    u8::try_from(scaled).unwrap_or(end)
+}
+
+fn library_failure(failure: LibraryFailure) -> CatalogFailure {
+    match failure {
+        LibraryFailure::DiskFull => CatalogFailure::DiskFull,
+        LibraryFailure::Io => CatalogFailure::OpenFailed,
+        LibraryFailure::Corrupt | LibraryFailure::Unsupported => CatalogFailure::CatalogCorrupt,
+    }
+}
+
+/// v2 lifecycle: open the live library when it is valid; otherwise prepare the
+/// verified seed catalog and build the library from it. The installed seed copy is
+/// removed afterwards because the library supersedes it.
+fn run_library_lifecycle(
+    manifest: &CatalogManifest,
+    paths: &CatalogPaths,
+    debug_catalog: Option<&Path>,
+    force_recovery: bool,
+    system: &dyn CatalogSystem,
+    progress: &ProgressCallback<'_>,
+) -> Result<(CatalogHandle, u64), CatalogFailure> {
+    let library_handle = || CatalogHandle {
+        path: paths.library.clone(),
+        catalog_version: LIBRARY_CATALOG_VERSION.to_owned(),
+    };
+    if !force_recovery {
+        progress(CatalogStatusKind::Verifying, CatalogStage::CheckingSeal, 3);
+        if let Ok(visible) = library::validate_library(&paths.library) {
+            progress(CatalogStatusKind::Verifying, CatalogStage::Opening, 95);
+            return Ok((library_handle(), visible));
+        }
+    }
+    let rebuilding = force_recovery || paths.library.exists();
+    let seed_progress =
+        |state, stage, value: u8| progress(state, stage, scale_progress(value, 0, 60));
+    let seed = run_catalog_lifecycle(
+        manifest,
+        paths,
+        debug_catalog,
+        force_recovery,
+        system,
+        &seed_progress,
+    )?;
+    let state = if rebuilding {
+        CatalogStatusKind::Recovering
+    } else {
+        CatalogStatusKind::Initializing
+    };
+    progress(state, CatalogStage::BuildingLibrary, 60);
+    let visible = library::build_from_seed(
+        &seed.path,
+        &paths.library,
+        &manifest.catalog_version,
+        &manifest.source_frozen_at,
+        &|value| {
+            progress(
+                state,
+                CatalogStage::BuildingLibrary,
+                scale_progress(value, 60, 99),
+            )
+        },
+    )
+    .map_err(library_failure)?;
+    if debug_catalog.is_none() {
+        for path in [&paths.destination, &paths.seal, &paths.previous] {
+            if path.exists() {
+                let _ = system.remove_file(path);
+            }
+        }
+    }
+    Ok((library_handle(), visible))
+}
 
 fn run_catalog_lifecycle(
     manifest: &CatalogManifest,
@@ -1514,6 +1612,41 @@ mod tests {
         );
         let samples = samples.lock().expect("samples lock");
         assert!(samples.windows(2).all(|window| window[0] <= window[1]));
+    }
+
+    #[test]
+    fn library_lifecycle_builds_once_removes_the_seed_and_reopens_fast() {
+        let fixture = RuntimeCatalogFixtureBuilder::new().build();
+        let paths = test_paths(&fixture);
+        let samples = Mutex::new(Vec::new());
+        let (handle, _visible) = run_library_lifecycle(
+            &fixture.manifest,
+            &paths,
+            None,
+            false,
+            &generous_space(),
+            &|_, _, value| samples.lock().expect("samples lock").push(value),
+        )
+        .expect("library should build from the archive");
+        assert_eq!(handle.path, paths.library);
+        assert_eq!(handle.catalog_version, LIBRARY_CATALOG_VERSION);
+        assert!(paths.library.is_file());
+        assert!(!paths.destination.exists(), "the seed copy is reclaimed");
+        let samples = samples.lock().expect("samples lock").clone();
+        assert!(samples.iter().any(|value| *value >= 60));
+
+        // A second start opens the library without touching the archive.
+        fs::remove_file(&fixture.archive).expect("archive removable");
+        let (again, _) = run_library_lifecycle(
+            &fixture.manifest,
+            &paths,
+            None,
+            false,
+            &generous_space(),
+            &no_progress,
+        )
+        .expect("valid library reopens without the seed");
+        assert_eq!(again.path, paths.library);
     }
 
     #[test]

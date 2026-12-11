@@ -23,10 +23,10 @@ const emmyStateSchema = z.enum([
   "error",
   "offline",
 ]);
-const emmyBuiltInProviderSchema = z.enum(["groq", "gemini", "openrouter", "cerebras"]);
-export const emmyProviderSchema = z.enum(["groq", "gemini", "openrouter", "cerebras", "custom"]);
+const emmyBuiltInProviderSchema = z.enum(["groq", "gemini", "openrouter", "cerebras", "anthropic"]);
+export const emmyProviderSchema = z.enum(["groq", "gemini", "openrouter", "cerebras", "anthropic", "custom"]);
 const emmyMessageRoleSchema = z.enum(["user", "assistant", "tool"]);
-const llmErrorSchema = z.discriminatedUnion("code", [
+export const llmErrorSchema = z.discriminatedUnion("code", [
   z.object({ code: z.literal("rate_limit"), retryAfterSeconds: z.number().int().nonnegative().nullable() }).strict(),
   z.object({ code: z.literal("timeout") }).strict(),
   z.object({ code: z.literal("transport") }).strict(),
@@ -200,7 +200,7 @@ const emmyProviderConfigurationSchema = z
 export const emmyConfigurationSchema = z
   .object({
     available: z.boolean(),
-    providers: z.array(emmyProviderConfigurationSchema).length(4),
+    providers: z.array(emmyProviderConfigurationSchema).length(5),
     customApi: z.object({
       baseUrl: z.string().url().max(2_048),
       model: z.string().trim().min(1).max(200),

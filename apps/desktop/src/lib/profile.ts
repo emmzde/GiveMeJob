@@ -22,11 +22,18 @@ const profileFieldsSchema = z
   .object({
     preferredRoles: z.array(profileValueSchema).max(5),
     seniority: senioritySchema.nullable(),
-    skills: z.array(profileValueSchema).max(50),
+    skills: z.array(profileValueSchema).max(80),
     country: profileValueSchema.nullable(),
     city: profileValueSchema.nullable(),
     remoteModes: z.array(remoteModeSchema).max(3),
     salaryMinUsdYear: z.number().finite().min(0).max(10_000_000).nullable(),
+    yearsExperience: z.number().finite().min(0).max(70).nullable().optional(),
+    headline: z
+      .string()
+      .trim()
+      .max(160)
+      .nullable()
+      .optional(),
   })
   .strict();
 

@@ -5,11 +5,13 @@ use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::{
+    geo,
     ipc::IpcError,
     search::{
         canonical_role_concepts,
-        dto::{JobDetail, JobId, RemoteMode, Seniority},
+        dto::{JobDetail, JobId, JobStatus, RemoteMode, Seniority},
     },
+    skills::{taxonomy, SkillCategory},
     user::UserProfile,
 };
 
@@ -86,6 +88,66 @@ pub(crate) struct MatchBreakdown {
     pub(crate) components: MatchComponents,
     pub(crate) strengths: Vec<MatchReason>,
     pub(crate) gaps: Vec<MatchReason>,
+    #[serde(default)]
+    pub(crate) skills: SkillAlignment,
+    #[serde(default)]
+    pub(crate) constraints: Vec<MatchConstraint>,
+    #[serde(default)]
+    pub(crate) confidence: MatchConfidence,
+}
+
+/// Which of the vacancy's skills the candidate has, split into hard and soft skills.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SkillAlignment {
+    pub(crate) matched: Vec<String>,
+    pub(crate) missing: Vec<String>,
+    pub(crate) matched_soft: Vec<String>,
+    pub(crate) missing_soft: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ConstraintKind {
+    WorkMode,
+    Location,
+    RemoteRegion,
+    Salary,
+    SalaryUnknown,
+    Seniority,
+    Experience,
+    Language,
+    Closed,
+    PossiblyOutdated,
+}
+
+#[derive(
+    Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ConstraintSeverity {
+    Blocker,
+    Warning,
+    Info,
+}
+
+/// A condition that limits the match regardless of the score.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct MatchConstraint {
+    pub(crate) kind: ConstraintKind,
+    pub(crate) severity: ConstraintSeverity,
+    pub(crate) values: Vec<String>,
+}
+
+/// How much evidence the score rests on.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MatchConfidence {
+    #[default]
+    Low,
+    Medium,
+    High,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
@@ -99,7 +161,8 @@ pub(crate) fn compute_match(
     profile: &UserProfile,
     job: &JobDetail,
 ) -> Result<MatchBreakdown, IpcError> {
-    let skills = score_skills(profile, job);
+    let alignment = align_skills(profile, job);
+    let skills = score_skills(profile, job, &alignment);
     let role = score_role(profile, job)?;
     let seniority = score_seniority(profile, job);
     let location = score_location(profile, job);
@@ -146,12 +209,202 @@ pub(crate) fn compute_match(
             gaps.push(component.gap);
         }
     }
+    let known = [
+        components.skills,
+        components.role,
+        components.seniority,
+        components.location,
+        components.salary,
+    ]
+    .iter()
+    .filter(|value| value.is_some())
+    .count();
+    let confidence = match (known, components.skills.is_some()) {
+        (4.., true) => MatchConfidence::High,
+        (3.., _) | (2, true) => MatchConfidence::Medium,
+        _ => MatchConfidence::Low,
+    };
     Ok(MatchBreakdown {
         score,
         components,
         strengths,
         gaps,
+        constraints: constraints(profile, job, &alignment),
+        skills: alignment,
+        confidence,
     })
+}
+
+fn canonical(value: &str) -> String {
+    normalize(&taxonomy().canonical_name(value))
+}
+
+fn is_soft(value: &str) -> bool {
+    taxonomy().category_of(value).is_some_and(|category| {
+        matches!(category, SkillCategory::Soft | SkillCategory::HumanLanguage)
+    })
+}
+
+/// Compares skills through the taxonomy so "Python", "питон" and the legacy
+/// "Python (computer programming)" are the same skill.
+pub(crate) fn align_skills(profile: &UserProfile, job: &JobDetail) -> SkillAlignment {
+    let owned = profile
+        .skills
+        .iter()
+        .map(|skill| canonical(skill))
+        .collect::<BTreeSet<_>>();
+    let mut alignment = SkillAlignment::default();
+    let mut seen = BTreeSet::new();
+    for skill in &job.skills {
+        let display = taxonomy().canonical_name(skill);
+        if !seen.insert(normalize(&display)) {
+            continue;
+        }
+        let has = owned.contains(&normalize(&display));
+        match (is_soft(skill), has) {
+            (false, true) => alignment.matched.push(display),
+            (false, false) => alignment.missing.push(display),
+            (true, true) => alignment.matched_soft.push(display),
+            (true, false) => alignment.missing_soft.push(display),
+        }
+    }
+    alignment
+}
+
+fn expected_years(seniority: Seniority) -> f64 {
+    match seniority {
+        Seniority::Intern | Seniority::Junior => 0.0,
+        Seniority::Middle => 2.0,
+        Seniority::Senior | Seniority::Manager => 5.0,
+        Seniority::Lead => 6.0,
+        Seniority::Staff => 8.0,
+        Seniority::Principal | Seniority::Director => 10.0,
+        Seniority::Executive => 12.0,
+    }
+}
+
+fn constraints(
+    profile: &UserProfile,
+    job: &JobDetail,
+    alignment: &SkillAlignment,
+) -> Vec<MatchConstraint> {
+    let mut found = Vec::new();
+    let mut push = |kind, severity, values: Vec<String>| {
+        found.push(MatchConstraint {
+            kind,
+            severity,
+            values,
+        });
+    };
+    if let Some(lifecycle) = &job.lifecycle {
+        match lifecycle.status {
+            JobStatus::Closed => push(
+                ConstraintKind::Closed,
+                ConstraintSeverity::Blocker,
+                lifecycle.closed_at.clone().into_iter().collect(),
+            ),
+            JobStatus::Stale => push(
+                ConstraintKind::PossiblyOutdated,
+                ConstraintSeverity::Warning,
+                job.posted_at.clone().into_iter().collect(),
+            ),
+            JobStatus::Active => {}
+        }
+    }
+    if let Some(mode) = job.remote_mode {
+        if !profile.remote_modes.is_empty() && !profile.remote_modes.contains(&mode) {
+            let severity =
+                if mode == RemoteMode::Onsite && profile.remote_modes == [RemoteMode::Remote] {
+                    ConstraintSeverity::Blocker
+                } else {
+                    ConstraintSeverity::Warning
+                };
+            push(
+                ConstraintKind::WorkMode,
+                severity,
+                vec![mode.as_str().to_owned()],
+            );
+        }
+    }
+    let profile_country = profile.country.as_deref().and_then(geo::country_from_name);
+    let job_country = job
+        .country
+        .clone()
+        .or_else(|| geo::parse_location(&job.location_text).country);
+    if let (Some(mine), Some(theirs)) = (profile_country, job_country) {
+        if mine != theirs {
+            if job.remote_mode == Some(RemoteMode::Remote) {
+                push(
+                    ConstraintKind::RemoteRegion,
+                    ConstraintSeverity::Warning,
+                    vec![theirs],
+                );
+            } else {
+                push(
+                    ConstraintKind::Location,
+                    ConstraintSeverity::Blocker,
+                    vec![theirs, job.location_text.clone()],
+                );
+            }
+        }
+    }
+    match (profile.salary_min_usd_year, job.salary_usd_year) {
+        (Some(expected), Some(actual)) if actual < expected => push(
+            ConstraintKind::Salary,
+            if actual < expected * 0.8 {
+                ConstraintSeverity::Warning
+            } else {
+                ConstraintSeverity::Info
+            },
+            vec![format!("{actual:.0}"), format!("{expected:.0}")],
+        ),
+        (Some(_), None) => push(
+            ConstraintKind::SalaryUnknown,
+            ConstraintSeverity::Info,
+            Vec::new(),
+        ),
+        _ => {}
+    }
+    if let (Some(mine), Some(theirs)) = (profile.seniority, job.seniority) {
+        let gap = i16::from(seniority_rank(theirs)) - i16::from(seniority_rank(mine));
+        if gap >= 2 {
+            push(
+                ConstraintKind::Seniority,
+                ConstraintSeverity::Warning,
+                vec![mine.as_str().to_owned(), theirs.as_str().to_owned()],
+            );
+        }
+    }
+    if let (Some(years), Some(theirs)) = (profile.years_experience, job.seniority) {
+        let expected = expected_years(theirs);
+        if years + 1.0 < expected {
+            push(
+                ConstraintKind::Experience,
+                ConstraintSeverity::Warning,
+                vec![format!("{years:.0}"), format!("{expected:.0}")],
+            );
+        }
+    }
+    let profile_languages = profile
+        .skills
+        .iter()
+        .filter(|skill| taxonomy().category_of(skill) == Some(SkillCategory::HumanLanguage))
+        .count();
+    if profile_languages > 0 {
+        for language in alignment
+            .missing_soft
+            .iter()
+            .filter(|skill| taxonomy().category_of(skill) == Some(SkillCategory::HumanLanguage))
+        {
+            push(
+                ConstraintKind::Language,
+                ConstraintSeverity::Warning,
+                vec![language.clone()],
+            );
+        }
+    }
+    found.sort_by_key(|constraint| constraint.severity);
+    found
 }
 
 struct ScoredComponent {
@@ -160,25 +413,31 @@ struct ScoredComponent {
     gap: MatchReason,
 }
 
-fn score_skills(profile: &UserProfile, job: &JobDetail) -> Option<ScoredComponent> {
+fn score_skills(
+    profile: &UserProfile,
+    job: &JobDetail,
+    alignment: &SkillAlignment,
+) -> Option<ScoredComponent> {
     if profile.skills.is_empty() || job.skills.is_empty() {
         return None;
     }
-    let preferred = profile
-        .skills
-        .iter()
-        .map(|skill| normalize(skill))
-        .collect::<BTreeSet<_>>();
-    let mut matched = Vec::new();
-    let mut missing = Vec::new();
-    for skill in &job.skills {
-        if preferred.contains(&normalize(skill)) {
-            matched.push(skill.clone());
-        } else {
-            missing.push(skill.clone());
+    let hard_total = alignment.matched.len() + alignment.missing.len();
+    let soft_total = alignment.matched_soft.len() + alignment.missing_soft.len();
+    // Hard skills decide the score; soft skills only nudge it.
+    let score = match (hard_total, soft_total) {
+        (0, 0) => return None,
+        (0, _) => percentage(alignment.matched_soft.len(), soft_total),
+        (_, 0) => percentage(alignment.matched.len(), hard_total),
+        _ => {
+            let hard = f64::from(percentage(alignment.matched.len(), hard_total));
+            let soft = f64::from(percentage(alignment.matched_soft.len(), soft_total));
+            (hard * 0.85 + soft * 0.15).round() as u8
         }
-    }
-    let score = percentage(matched.len(), job.skills.len());
+    };
+    let mut matched = alignment.matched.clone();
+    matched.extend(alignment.matched_soft.iter().cloned());
+    let mut missing = alignment.missing.clone();
+    missing.extend(alignment.missing_soft.iter().cloned());
     Some(ScoredComponent {
         score,
         strength: reason(
@@ -271,17 +530,21 @@ fn score_location(profile: &UserProfile, job: &JobDetail) -> Option<ScoredCompon
         .filter(|value| !value.is_empty())
         .collect::<Vec<_>>();
     let normalized_job_location = normalize(&job.location_text);
-    let geography_score = if profile_locations.is_empty() || normalized_job_location.is_empty() {
-        None
-    } else {
-        Some(
-            u8::from(
-                profile_locations
-                    .iter()
-                    .any(|location| normalized_job_location.contains(location)),
-            ) * 100,
-        )
-    };
+    let profile_country = profile.country.as_deref().and_then(geo::country_from_name);
+    let geography_score =
+        if let (Some(mine), Some(theirs)) = (profile_country, job.country.as_deref()) {
+            Some(u8::from(mine == theirs) * 100)
+        } else if profile_locations.is_empty() || normalized_job_location.is_empty() {
+            None
+        } else {
+            Some(
+                u8::from(
+                    profile_locations
+                        .iter()
+                        .any(|location| normalized_job_location.contains(location)),
+                ) * 100,
+            )
+        };
     let score = if job.remote_mode == Some(RemoteMode::Remote) && mode_score == Some(100) {
         100
     } else {
@@ -430,6 +693,8 @@ mod tests {
             city: Some("Baku".to_owned()),
             remote_modes: vec![RemoteMode::Remote, RemoteMode::Hybrid],
             salary_min_usd_year: Some(100_000.0),
+            years_experience: Some(6.0),
+            headline: None,
             version: 1,
             created_at: "2026-08-01T12:00:00.000Z".to_owned(),
             updated_at: "2026-08-01T12:00:00.000Z".to_owned(),
@@ -458,6 +723,8 @@ mod tests {
             source_url: "https://example.com/jobs/42".to_owned(),
             apply_url: None,
             snapshot_version: "1".to_owned(),
+            country: None,
+            lifecycle: None,
         }
     }
 
@@ -535,6 +802,86 @@ mod tests {
             serde_json::to_vec(&first).expect("breakdown should serialize"),
             serde_json::to_vec(&second).expect("breakdown should serialize identically")
         );
+    }
+
+    #[test]
+    fn skills_match_through_the_taxonomy_and_soft_skills_only_nudge() {
+        let mut profile = profile();
+        profile.skills = vec![
+            "питон".to_owned(),
+            "postgres".to_owned(),
+            "Communication".to_owned(),
+        ];
+        let mut job = job();
+        job.skills = vec![
+            "Python (computer programming)".to_owned(),
+            "PostgreSQL".to_owned(),
+            "Kubernetes".to_owned(),
+            "Teamwork".to_owned(),
+            "Communication".to_owned(),
+        ];
+        let breakdown = compute_match(&profile, &job).expect("match");
+        assert_eq!(breakdown.skills.matched, vec!["Python", "PostgreSQL"]);
+        assert_eq!(breakdown.skills.missing, vec!["Kubernetes"]);
+        assert_eq!(breakdown.skills.matched_soft, vec!["Communication"]);
+        assert_eq!(breakdown.skills.missing_soft, vec!["Teamwork"]);
+        // 2/3 hard (67) * 0.85 + 1/2 soft (50) * 0.15 = 64.45
+        assert_eq!(breakdown.components.skills, Some(64));
+        assert_eq!(breakdown.confidence, super::MatchConfidence::High);
+    }
+
+    #[test]
+    fn constraints_explain_what_limits_a_match() {
+        use super::{ConstraintKind, ConstraintSeverity};
+        let mut profile = profile();
+        profile.remote_modes = vec![RemoteMode::Remote];
+        profile.years_experience = Some(2.0);
+        profile.skills.push("English".to_owned());
+        let mut job = job();
+        job.remote_mode = Some(RemoteMode::Onsite);
+        job.country = Some("DE".to_owned());
+        job.seniority = Some(Seniority::Senior);
+        job.salary_usd_year = Some(60_000.0);
+        job.skills.push("German".to_owned());
+        let breakdown = compute_match(&profile, &job).expect("match");
+        let kinds = breakdown
+            .constraints
+            .iter()
+            .map(|c| (c.kind, c.severity))
+            .collect::<Vec<_>>();
+        assert!(
+            kinds.contains(&(ConstraintKind::WorkMode, ConstraintSeverity::Blocker)),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(ConstraintKind::Location, ConstraintSeverity::Blocker)),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(ConstraintKind::Salary, ConstraintSeverity::Warning)),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(ConstraintKind::Experience, ConstraintSeverity::Warning)),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(ConstraintKind::Language, ConstraintSeverity::Warning)),
+            "{kinds:?}"
+        );
+        assert_eq!(
+            breakdown.constraints[0].severity,
+            ConstraintSeverity::Blocker,
+            "blockers sort first"
+        );
+
+        job.remote_mode = Some(RemoteMode::Remote);
+        let remote = compute_match(&profile, &job).expect("match");
+        assert!(remote
+            .constraints
+            .iter()
+            .any(|c| c.kind == ConstraintKind::RemoteRegion
+                && c.severity == ConstraintSeverity::Warning));
     }
 
     #[test]

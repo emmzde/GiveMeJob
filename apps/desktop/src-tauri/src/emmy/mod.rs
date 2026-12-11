@@ -3,6 +3,7 @@ pub(crate) mod contracts;
 pub(crate) mod credentials;
 pub(crate) mod providers;
 pub(crate) mod router;
+pub(crate) mod studio;
 pub(crate) mod tools;
 
 pub(crate) use agent::{confirm_shortlist, load_conversation, run_turn};

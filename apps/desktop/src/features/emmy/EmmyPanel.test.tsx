@@ -57,7 +57,7 @@ describe("EmmyPanel vertical", () => {
     vi.spyOn(emmyApi, "getConfiguration").mockResolvedValue({
       available: true,
       customApi: null,
-      providers: ["groq", "gemini", "openrouter", "cerebras"].map((provider) => ({
+      providers: ["groq", "gemini", "openrouter", "cerebras", "anthropic"].map((provider) => ({
         provider: provider as "groq" | "gemini" | "openrouter" | "cerebras",
         configured: provider === "cerebras",
         byokConfigured: provider === "cerebras",
@@ -95,7 +95,7 @@ describe("EmmyPanel vertical", () => {
     vi.spyOn(emmyApi, "getConfiguration").mockResolvedValue({
       available: true,
       customApi: null,
-      providers: ["groq", "gemini", "openrouter", "cerebras"].map((provider) => ({
+      providers: ["groq", "gemini", "openrouter", "cerebras", "anthropic"].map((provider) => ({
         provider: provider as "groq" | "gemini" | "openrouter" | "cerebras",
         configured: provider === "groq",
         byokConfigured: provider === "groq",
@@ -143,7 +143,7 @@ describe("EmmyPanel vertical", () => {
     vi.spyOn(emmyApi, "getConfiguration").mockResolvedValue({
       available: true,
       customApi: null,
-      providers: ["groq", "gemini", "openrouter", "cerebras"].map((provider) => ({
+      providers: ["groq", "gemini", "openrouter", "cerebras", "anthropic"].map((provider) => ({
         provider: provider as "groq" | "gemini" | "openrouter" | "cerebras",
         configured: provider === "groq",
         byokConfigured: provider === "groq",

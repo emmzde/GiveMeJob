@@ -2,7 +2,7 @@ import { z } from "zod";
 
 import type { JobId } from "@/lib/catalog";
 import { call, callEmmy, nullSchema } from "@/lib/ipc";
-import { resumeAnalysisSchema } from "@/lib/career";
+import { resumeAnalysisSchema, careerReportSchema } from "@/lib/career";
 
 export const documentKindSchema = z.enum([
   "resume_review",
@@ -76,6 +76,9 @@ export const careerOutlookSchema = z.object({
   unverifiedNumbers: z.array(z.string()),
   provenance: provenanceSchema,
 });
+
+/** History retains the offline report used to ground the narrative. */
+export const storedOutlookSchema = z.object({ outlook: careerOutlookSchema, report: careerReportSchema });
 
 function studioResult<T extends z.ZodType>(schema: T) {
   return z.object({ document: documentSummarySchema, result: schema });

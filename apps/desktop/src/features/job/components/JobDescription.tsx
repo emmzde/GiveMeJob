@@ -20,8 +20,7 @@ export function JobDescription({ description }: { description: string }) {
           return (
             <aside className="callout my-2" key={index}>
               <span>
-                <strong>{t("note")}: </strong>
-                {block.text}
+                <strong>{t("note")}</strong> {block.text}
               </span>
             </aside>
           );

@@ -62,9 +62,7 @@ export function getActiveFilterChips(draft: SearchDraft): ActiveFilterChip[] {
       label: employmentTypeLabels[employmentType],
       remove: (current) => ({
         ...current,
-        employmentTypes: current.employmentTypes.filter(
-          (value) => value !== employmentType,
-        ),
+        employmentTypes: current.employmentTypes.filter((value) => value !== employmentType),
       }),
     });
   }
@@ -105,6 +103,13 @@ export function getActiveFilterChips(draft: SearchDraft): ActiveFilterChip[] {
         ...current,
         sources: current.sources.filter((value) => value !== source),
       }),
+    });
+  }
+  for (const company of draft.companies) {
+    chips.push({
+      id: "company:" + company,
+      label: company,
+      remove: (current) => ({ ...current, companies: current.companies.filter((v) => v !== company) }),
     });
   }
   return chips;

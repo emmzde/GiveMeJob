@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { TrackButton } from "@/features/board/TrackButton";
 import { stageLabel } from "@/features/board/stages";
-import { freshnessDot } from "@/features/feed/components/Feed";
+import { freshnessDot } from "@/features/feed/freshness";
 import { formatSalaryRange, normalizeJobTitle, normalizeSkillLabel } from "@/features/feed/jobPresentation";
 import { employmentTypeLabels, remoteModeLabels, seniorityLabels } from "@/features/feed/searchLabels";
 import { constraintLabel, matchLevel } from "@/features/match/matchPresentation";
@@ -27,13 +27,24 @@ const rows: Row[] = [
   { label: "location", render: (item) => item.job.locationText || "—" },
   { label: "workMode", render: (item) => (item.job.remoteMode ? remoteModeLabels[item.job.remoteMode] : "—") },
   { label: "seniority", render: (item) => (item.job.seniority ? seniorityLabels[item.job.seniority] : "—") },
-  { label: "employment", render: (item) => (item.job.employmentType ? employmentTypeLabels[item.job.employmentType] : "—") },
+  {
+    label: "employment",
+    render: (item) => (item.job.employmentType ? employmentTypeLabels[item.job.employmentType] : "—"),
+  },
   {
     label: "salary",
     render: (item, best) => (
-      <span className={item.job.salaryUsdYear !== null && item.job.salaryUsdYear === best.salary ? "text-[var(--good)]" : undefined}>
+      <span
+        className={
+          item.job.salaryUsdYear !== null && item.job.salaryUsdYear === best.salary ? "text-[var(--good)]" : undefined
+        }
+      >
         {formatSalaryRange(item.job) ?? t("salaryNotSpecified")}
-        {item.job.salaryUsdYear ? <span className="faint block text-[11.5px]">≈ {formatUsdYear(item.job.salaryUsdYear)} {t("perYearUsd")}</span> : null}
+        {item.job.salaryUsdYear ? (
+          <span className="faint block text-[11.5px]">
+            ≈ {formatUsdYear(item.job.salaryUsdYear)} {t("perYearUsd")}
+          </span>
+        ) : null}
       </span>
     ),
   },
@@ -43,7 +54,9 @@ const rows: Row[] = [
       item.breakdown ? (
         <span className="score-number text-[16px]" data-level={matchLevel(item.breakdown.score)}>
           {item.breakdown.score}
-          {item.breakdown.score === best.score ? <span className="badge badge-good ml-2 align-middle">{t("compareBest")}</span> : null}
+          {item.breakdown.score === best.score ? (
+            <span className="badge badge-good ml-2 align-middle">{t("compareBest")}</span>
+          ) : null}
         </span>
       ) : (
         <span className="faint">{t("matchNeedsProfileShort")}</span>
@@ -106,7 +119,10 @@ const rows: Row[] = [
       );
     },
   },
-  { label: "applicationStage", render: (item) => (item.application ? stageLabel(item.application.stage) : t("notTracked")) },
+  {
+    label: "applicationStage",
+    render: (item) => (item.application ? stageLabel(item.application.stage) : t("notTracked")),
+  },
 ];
 
 export function CompareDialog() {
@@ -149,8 +165,16 @@ export function CompareDialog() {
                   <th className="align-top" key={item.job.id} scope="col">
                     <div className="grid gap-1.5 py-2 text-[var(--text)]">
                       <span className="flex items-start gap-2">
-                        <span className="flex-1 text-[13px] font-semibold leading-snug whitespace-normal">{normalizeJobTitle(item.job.title)}</span>
-                        <Button aria-label={t("compareRemove")} icon onClick={() => toggleCompare(item.job.id)} size="sm" variant="ghost">
+                        <span className="flex-1 text-[13px] font-semibold leading-snug whitespace-normal">
+                          {normalizeJobTitle(item.job.title)}
+                        </span>
+                        <Button
+                          aria-label={t("compareRemove")}
+                          icon
+                          onClick={() => toggleCompare(item.job.id)}
+                          size="sm"
+                          variant="ghost"
+                        >
                           <X aria-hidden="true" />
                         </Button>
                       </span>

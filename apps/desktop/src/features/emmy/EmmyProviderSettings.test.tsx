@@ -17,6 +17,7 @@ vi.mock("@/features/emmy/hooks", () => ({
         model: "local-model",
       },
       providers: [
+        { byokConfigured: false, configured: false, demoAvailable: false, provider: "anthropic" },
         { byokConfigured: true, configured: true, demoAvailable: false, provider: "openrouter" },
         { byokConfigured: false, configured: false, demoAvailable: false, provider: "groq" },
         { byokConfigured: false, configured: false, demoAvailable: false, provider: "gemini" },
@@ -28,13 +29,14 @@ vi.mock("@/features/emmy/hooks", () => ({
 }));
 
 describe("EmmyProviderSettings", () => {
-  it("renders one universal API connection instead of provider-specific forms", () => {
+  it("supports five providers alongside the custom connection", () => {
     render(
       <QueryClientProvider client={createAppQueryClient()}>
         <EmmyProviderSettings />
       </QueryClientProvider>,
     );
 
+    expect(screen.getByLabelText("Anthropic " + t("emmyApiKey"))).toHaveAttribute("type", "password");
     expect(screen.getByText(t("emmyCustomApiTitle"))).toBeInTheDocument();
     expect(screen.getByLabelText(t("emmyBaseUrl"))).toHaveValue("http://127.0.0.1:1234/v1");
     expect(screen.getByLabelText(t("emmyModel"))).toHaveValue("local-model");

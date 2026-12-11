@@ -12,10 +12,7 @@ interface AppErrorBoundaryState {
   hasError: boolean;
 }
 
-export class AppErrorBoundary extends Component<
-  AppErrorBoundaryProps,
-  AppErrorBoundaryState
-> {
+export class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorBoundaryState> {
   state: AppErrorBoundaryState = { hasError: false };
 
   static getDerivedStateFromError(): AppErrorBoundaryState {
@@ -31,24 +28,20 @@ export class AppErrorBoundary extends Component<
   render(): ReactNode {
     if (this.state.hasError) {
       return (
-        <main
-          className="grid min-h-screen place-items-center bg-[var(--bg)] p-6 text-[var(--text)]"
-        >
+        <main className="grid min-h-screen place-items-center bg-[var(--bg)] p-6 text-[var(--text)]">
           <section
             aria-live="assertive"
-            className="w-full max-w-md overflow-hidden rounded-[var(--radius-lg)] border border-[var(--border-strong)] bg-[var(--panel-card)]"
+            className="w-full max-w-md overflow-hidden rounded-[var(--r-3)] border border-[var(--line-strong)] bg-[var(--surface)]"
             role="alert"
           >
-            <header className="flex h-12 items-center gap-2 border-b border-[var(--border)] bg-[var(--panel-frame)] px-4">
+            <header className="flex h-12 items-center gap-2 border-b border-[var(--line)] bg-[var(--bg)] px-4">
               <BrandMark size={28} />
               <BrandWordmark />
             </header>
             <div className="p-5">
-              <p className="ui-mono text-[10px] uppercase tracking-[0.08em] text-[var(--danger)]">Error</p>
+              <p className="ui-mono text-[10px] uppercase tracking-[0.08em] text-[var(--bad)]">Error</p>
               <h1 className="mt-2 text-lg font-semibold tracking-[-0.02em]">{t("unexpectedErrorTitle")}</h1>
-              <p className="mt-2 text-sm leading-6 text-[var(--text-secondary)]">
-                {t("unexpectedErrorDescription")}
-              </p>
+              <p className="mt-2 text-sm leading-6 text-[var(--text-secondary)]">{t("unexpectedErrorDescription")}</p>
             </div>
           </section>
         </main>

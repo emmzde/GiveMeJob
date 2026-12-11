@@ -11,7 +11,6 @@ import { Toasts } from "@/components/ui/toasts";
 import type { CatalogViewState } from "@/features/catalog/catalogStatus";
 import { CommandPalette } from "@/features/commands/CommandPalette";
 import { useSystemEvents } from "@/features/sync/hooks";
-import { t } from "@/lib/i18n";
 
 const EmmyPanel = lazy(() => import("@/features/emmy/EmmyPanel").then((module) => ({ default: module.EmmyPanel })));
 const CompareDialog = lazy(() =>
@@ -35,11 +34,11 @@ export function AppShell({ catalog, children }: { catalog: CatalogViewState; chi
         <NavigationSidebar />
         <div className="shell-content">{children}</div>
         {emmyOpen ? (
-          <aside aria-label={t("emmyPanelLabel")} className="emmy-dock">
+          <div className="emmy-dock">
             <Suspense fallback={<div className="skeleton m-4 h-24" />}>
               <EmmyPanel onClose={() => setEmmyOpen(false)} />
             </Suspense>
-          </aside>
+          </div>
         ) : null}
       </div>
       <CommandPalette />

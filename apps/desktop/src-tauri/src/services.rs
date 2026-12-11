@@ -548,8 +548,12 @@ impl Services {
             .prepare(
                 "SELECT source.id, source.kind, source.board, source.label, source.enabled, source.origin,
                         source.last_success_at, source.last_error, source.last_added, source.last_closed,
-                        (SELECT count(*) FROM job_meta AS meta WHERE meta.board_key = source.id AND meta.status <> 'closed' AND meta.duplicate_of IS NULL)
+                        COALESCE(listings.open_jobs, 0)
                  FROM sync_sources AS source
+                 LEFT JOIN (
+                     SELECT board_key, count(*) AS open_jobs FROM job_meta
+                     WHERE status <> 'closed' AND duplicate_of IS NULL GROUP BY board_key
+                 ) AS listings ON listings.board_key = source.id
                  ORDER BY CASE source.origin WHEN 'builtin' THEN 0 WHEN 'user' THEN 1 ELSE 2 END, source.kind, source.label COLLATE NOCASE",
             )
             .map_err(|_| IpcError::Internal)?;
@@ -576,16 +580,17 @@ impl Services {
     }
 
     pub(crate) fn set_source_enabled(&self, ids: &[String], enabled: bool) -> Result<(), IpcError> {
-        let connection = self.library_writable()?;
+        let mut connection = self.library_writable()?;
+        let transaction = connection.transaction().map_err(|_| IpcError::Internal)?;
         for id in ids {
-            connection
+            transaction
                 .execute(
                     "UPDATE sync_sources SET enabled = ?1 WHERE id = ?2",
                     params![i64::from(enabled), id],
                 )
                 .map_err(|_| IpcError::Internal)?;
         }
-        Ok(())
+        transaction.commit().map_err(|_| IpcError::Internal)
     }
 
     pub(crate) fn remove_user_source(&self, id: &str) -> Result<(), IpcError> {

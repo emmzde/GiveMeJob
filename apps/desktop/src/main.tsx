@@ -10,14 +10,12 @@ import { applyDocumentTheme, resolveTheme } from "@/app/theme";
 import "@fontsource-variable/inter";
 import "@fontsource-variable/jetbrains-mono";
 import "@/styles/index.css";
+import "@/styles/workspace.css";
 import "@/styles/emmy-mascot.css";
 
 applyDocumentTheme(
   document.documentElement,
-  resolveTheme(
-    useAppUiStore.getState().theme,
-    window.matchMedia("(prefers-color-scheme: dark)").matches,
-  ),
+  resolveTheme(useAppUiStore.getState().theme, window.matchMedia("(prefers-color-scheme: dark)").matches),
 );
 
 const appRoot = document.getElementById("root");

@@ -157,10 +157,52 @@ jobs:
           retention-days: 14
           path: release-assets/*
 
+  installed-smoke:
+    name: Launch the installed app in a fresh Windows profile
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: GiveMeJob-Windows-v${{ needs.build.outputs.version }}
+          path: release-assets
+
+      - name: Install NSIS and build the first library without development tools
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          $installer = Get-Item -LiteralPath "release-assets/GiveMeJob_$($env:VERSION)_x64-setup.exe"
+          $hash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-Content -LiteralPath release-assets/SHA256SUMS.txt) -notcontains "$hash  $($installer.Name)") {
+            throw "Installer checksum mismatch"
+          }
+          $directory = Join-Path $env:RUNNER_TEMP 'GiveMeJob'
+          $data = Join-Path $env:LOCALAPPDATA 'GiveMeJob!\data'
+          if (Test-Path -LiteralPath $data) { throw "Expected an empty profile" }
+          $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
+          $setup = Start-Process -FilePath $installer.FullName -ArgumentList "/S /D=$directory" -WindowStyle Hidden -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Installer returned $($setup.ExitCode)" }
+          $binary = Join-Path $directory 'givemejob-desktop.exe'
+          $app = Start-Process -FilePath $binary -WindowStyle Hidden -PassThru
+          try {
+            $deadline = (Get-Date).AddMinutes(8)
+            do {
+              Start-Sleep -Seconds 2
+              if ($app.HasExited) { throw "App exited with code $($app.ExitCode)" }
+              $library = Test-Path -LiteralPath (Join-Path $data 'library.sqlite')
+              $userDb = Test-Path -LiteralPath (Join-Path $data 'user.sqlite')
+              if ((Get-Date) -gt $deadline) { throw "First launch timed out" }
+            } until ($library -and $userDb)
+          } finally {
+            if (!$app.HasExited) { Stop-Process -InputObject $app }
+          }
+
   publish:
     name: Publish GitHub Release
     if: ${{ inputs.publish_release }}
-    needs: build
+    needs: [build, installed-smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

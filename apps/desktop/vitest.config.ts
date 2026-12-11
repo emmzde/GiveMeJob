@@ -10,6 +10,8 @@ export default defineConfig({
   },
   test: {
     environment: "jsdom",
+    maxWorkers: 4,
+    testTimeout: 15000,
     setupFiles: ["./src/test/setup.ts"],
     css: true,
   },

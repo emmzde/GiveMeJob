@@ -15,7 +15,8 @@ import { Feed } from "@/features/feed/components/Feed";
 import { FilterBar } from "@/features/feed/components/FilterBar";
 import { SaveSearchDialog } from "@/features/feed/SaveSearchDialog";
 import { searchPageQueryKey, useSearchPage } from "@/features/feed/hooks/useSearchPage";
-import { createSearchDraft, resetSearchFilters, searchDraftToQuery } from "@/features/feed/searchDraft";
+import { getActiveFilterChips } from "@/features/feed/activeFilterChips";
+import { createSearchDraft, searchDraftToQuery } from "@/features/feed/searchDraft";
 import type { SearchDraft } from "@/features/feed/searchDraft";
 import { searchSortLabels } from "@/features/feed/searchLabels";
 import { flattenUniqueJobs } from "@/features/feed/searchPages";
@@ -54,7 +55,6 @@ export function SearchScreen({ active, catalog, recoverCatalog, isRecovering }: 
   const compareIds = useAppUiStore((state) => state.compareIds);
   const clearCompare = useAppUiStore((state) => state.clearCompare);
   const setCompareOpen = useAppUiStore((state) => state.setCompareOpen);
-  const pendingSearch = useAppUiStore((state) => state.pendingSearch);
   const consumePendingSearch = useAppUiStore((state) => state.consumePendingSearch);
   const track = useTrackJob();
   const sync = useSyncStatus();
@@ -63,7 +63,9 @@ export function SearchScreen({ active, catalog, recoverCatalog, isRecovering }: 
   const search = useSearchPage(committedQuery, ready);
   const retainedData =
     search.isError && retainedQuery
-      ? queryClient.getQueryData<InfiniteData<JobSearchPage, SearchCursor | undefined>>(searchPageQueryKey(retainedQuery))
+      ? queryClient.getQueryData<InfiniteData<JobSearchPage, SearchCursor | undefined>>(
+          searchPageQueryKey(retainedQuery),
+        )
       : undefined;
   const data = search.data ?? retainedData;
   const pages = useMemo(() => data?.pages ?? [], [data]);
@@ -84,25 +86,30 @@ export function SearchScreen({ active, catalog, recoverCatalog, isRecovering }: 
         return;
       }
       if (search.data !== undefined && !search.isPlaceholderData) setRetainedQuery(committedQuery);
+      useAppUiStore.setState({ selectedId: null });
       setCommittedQuery(nextQuery);
     },
     [committedQuery, search],
   );
 
-  useEffect(() => {
-    if (!pendingSearch) return;
-    setDraft(pendingSearch.draft);
-    setActiveSavedSearch(pendingSearch.savedSearchId);
-    commit(pendingSearch.draft, false);
-    consumePendingSearch();
-    if (pendingSearch.savedSearchId === null && pendingSearch.draft.text === "") {
-      requestAnimationFrame(() => inputRef.current?.focus());
-    }
-  }, [commit, consumePendingSearch, pendingSearch]);
+  useEffect(
+    () =>
+      useAppUiStore.subscribe(({ pendingSearch }, previous) => {
+        if (!pendingSearch || previous.pendingSearch === pendingSearch) return;
+        setDraft(pendingSearch.draft);
+        setActiveSavedSearch(pendingSearch.savedSearchId);
+        commit(pendingSearch.draft, false);
+        consumePendingSearch();
+        if (pendingSearch.savedSearchId === null && pendingSearch.draft.text === "") {
+          requestAnimationFrame(() => inputRef.current?.focus());
+        }
+      }),
+    [commit, consumePendingSearch],
+  );
 
   useEffect(() => {
     if (pages.length === 0 || search.isPlaceholderData || search.isError) return;
-    if (!jobs.some((job) => job.id === selectedId)) {
+    if (selectedId === null && jobs.length) {
       useAppUiStore.setState({ selectedId: jobs[0]?.id ?? null });
     }
   }, [jobs, pages.length, search.isError, search.isPlaceholderData, selectedId]);
@@ -137,7 +144,7 @@ export function SearchScreen({ active, catalog, recoverCatalog, isRecovering }: 
     commit(next, false);
   }
 
-  const hasFilters = JSON.stringify(resetSearchFilters(draft)) !== JSON.stringify(draft) || draft.text !== "";
+  const hasFilters = getActiveFilterChips(draft).length > 0 || draft.text !== "";
   const detailVisible = detailOpen && (selectedId !== null || jobs.length > 0);
 
   return (
@@ -152,7 +159,10 @@ export function SearchScreen({ active, catalog, recoverCatalog, isRecovering }: 
                 aria-describedby="search-syntax-hint"
                 disabled={!ready}
                 id="catalog-search-input"
-                onChange={(event) => setDraft({ ...draft, text: event.target.value })}
+                onChange={(event) => {
+                  setDraft({ ...draft, text: event.target.value });
+                  setActiveSavedSearch(null);
+                }}
                 onKeyDown={(event) => {
                   if (event.key === "Escape") event.currentTarget.blur();
                 }}
@@ -196,7 +206,11 @@ export function SearchScreen({ active, catalog, recoverCatalog, isRecovering }: 
                 <strong>{t("catalogError")}</strong>
                 <span>{catalog.status?.message ?? t("catalogErrorHint")}</span>
                 <span>
-                  <Button disabled={isRecovering} onClick={() => void recoverCatalog().catch(() => undefined)} size="sm">
+                  <Button
+                    disabled={isRecovering}
+                    onClick={() => void recoverCatalog().catch(() => undefined)}
+                    size="sm"
+                  >
                     <RotateCcw aria-hidden="true" />
                     {isRecovering ? t("catalogRetrying") : t("catalogRetry")}
                   </Button>
@@ -244,7 +258,12 @@ export function SearchScreen({ active, catalog, recoverCatalog, isRecovering }: 
                 ))}
               </select>
             </label>
-            <Button disabled={!ready || !hasFilters} onClick={() => setSaveOpen(true)} size="sm" title={t("saveSearchHint")}>
+            <Button
+              disabled={!ready || !hasFilters}
+              onClick={() => setSaveOpen(true)}
+              size="sm"
+              title={t("saveSearchHint")}
+            >
               <BellPlus aria-hidden="true" />
               {activeSavedSearch ? t("savedSearchActive") : t("saveSearch")}
             </Button>
@@ -283,7 +302,12 @@ export function SearchScreen({ active, catalog, recoverCatalog, isRecovering }: 
                   <Button onClick={clearCompare} size="sm" variant="ghost">
                     {t("clear")}
                   </Button>
-                  <Button disabled={compareIds.length < 2} onClick={() => setCompareOpen(true)} size="sm" variant="primary">
+                  <Button
+                    disabled={compareIds.length < 2}
+                    onClick={() => setCompareOpen(true)}
+                    size="sm"
+                    variant="primary"
+                  >
                     {t("compareOpen")}
                   </Button>
                 </span>

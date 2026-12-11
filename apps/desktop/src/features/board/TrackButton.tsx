@@ -20,7 +20,7 @@ export function TrackButton({ jobId, compact = false }: { jobId: JobId; compact?
   const anchorRef = useRef<HTMLButtonElement>(null);
   const current = application.data;
 
-  if (!current) {
+  if (!current || current.archived) {
     return (
       <Button
         aria-keyshortcuts="S"
@@ -53,7 +53,12 @@ export function TrackButton({ jobId, compact = false }: { jobId: JobId; compact?
 
   return (
     <>
-      <Button aria-expanded={menuOpen} aria-haspopup="menu" onClick={() => setMenuOpen((open) => !open)} ref={anchorRef}>
+      <Button
+        aria-expanded={menuOpen}
+        aria-haspopup="menu"
+        onClick={() => setMenuOpen((open) => !open)}
+        ref={anchorRef}
+      >
         <BookmarkCheck aria-hidden="true" className="text-[var(--accent-text)]" />
         {stageLabel(current.stage)}
         <ChevronDown aria-hidden="true" />

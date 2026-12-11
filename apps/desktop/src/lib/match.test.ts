@@ -7,6 +7,9 @@ import type { TauriAdapter } from "@/lib/tauri/adapter";
 const jobId = jobIdSchema.parse("42");
 const breakdown = {
   score: 88,
+  skills: { matched: ["Rust"], missing: [], matchedSoft: [], missingSoft: [] },
+  constraints: [],
+  confidence: "high",
   components: {
     skills: 75,
     role: 100,
@@ -14,9 +17,7 @@ const breakdown = {
     location: 75,
     salary: null,
   },
-  strengths: [
-    { component: "skills", code: "skills_overlap", values: ["Rust"] },
-  ],
+  strengths: [{ component: "skills", code: "skills_overlap", values: ["Rust"] }],
   gaps: [],
 } as const;
 

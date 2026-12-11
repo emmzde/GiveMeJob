@@ -49,12 +49,7 @@ interface SuggestionListProps {
   suggestions: readonly FilterSuggestion[];
 }
 
-export function SuggestionList({
-  activeIndex,
-  id,
-  onSelect,
-  suggestions,
-}: SuggestionListProps) {
+export function SuggestionList({ activeIndex, id, onSelect, suggestions }: SuggestionListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   // TanStack Virtual intentionally exposes mutable measurement methods.
   // eslint-disable-next-line react-hooks/incompatible-library
@@ -76,8 +71,8 @@ export function SuggestionList({
     return (
       <button
         aria-selected={activeIndex === index}
-        className={`flex h-11 w-full items-center gap-2 px-2 text-left text-xs hover:bg-[var(--bg-hover)] ${
-          activeIndex === index ? "bg-[var(--bg-active)]" : ""
+        className={`flex h-11 w-full items-center gap-2 px-2 text-left text-xs hover:bg-[var(--hover)] ${
+          activeIndex === index ? "bg-[var(--active)]" : ""
         }`}
         id={`${id}-option-${index}`}
         key={suggestion.value}
@@ -101,13 +96,7 @@ export function SuggestionList({
   }
 
   return (
-    <div
-      className="max-h-56 overflow-y-auto py-1"
-      data-virtualized="true"
-      id={id}
-      ref={scrollRef}
-      role="listbox"
-    >
+    <div className="max-h-56 overflow-y-auto py-1" data-virtualized="true" id={id} ref={scrollRef} role="listbox">
       <div className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>
         {virtualizer.getVirtualItems().map((row) => {
           const suggestion = suggestions[row.index];
@@ -192,14 +181,12 @@ export function FilterAutocomplete({
 
   return (
     <div className="relative">
-      <label className="flex min-h-9 items-center gap-2 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--bg-raised)] px-2">
+      <label className="flex min-h-9 items-center gap-2 rounded-[var(--r-2)] border border-[var(--line)] bg-[var(--raised)] px-2">
         <Search aria-hidden="true" className="size-4 shrink-0 text-[var(--text-secondary)]" />
         <span className="sr-only">{label}</span>
         <input
           aria-activedescendant={
-            showPopup && boundedActiveIndex >= 0
-              ? `${listboxId}-option-${boundedActiveIndex}`
-              : undefined
+            showPopup && boundedActiveIndex >= 0 ? `${listboxId}-option-${boundedActiveIndex}` : undefined
           }
           aria-autocomplete="list"
           aria-controls={showPopup ? listboxId : undefined}
@@ -224,7 +211,7 @@ export function FilterAutocomplete({
         />
       </label>
       {showPopup ? (
-        <div className="absolute z-20 mt-1 w-full overflow-hidden rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--bg-raised)] shadow-[var(--shadow-md)]">
+        <div className="absolute z-20 mt-1 w-full overflow-hidden rounded-[var(--r-2)] border border-[var(--line)] bg-[var(--raised)] shadow-[var(--shadow-pop)]">
           {isLoading ? (
             <p className="px-2 py-2 text-xs text-[var(--text-secondary)]" role="status">
               {t("suggestionsLoading")}
@@ -236,7 +223,7 @@ export function FilterAutocomplete({
           ) : (
             <>
               {trimmedQuery.length === 0 ? (
-                <p className="border-b border-[var(--border)] px-2 py-1.5 text-[10px] font-medium uppercase tracking-wide text-[var(--text-secondary)]">
+                <p className="border-b border-[var(--line)] px-2 py-1.5 text-[10px] font-medium uppercase tracking-wide text-[var(--text-secondary)]">
                   {t("popularSuggestions")}
                 </p>
               ) : null}

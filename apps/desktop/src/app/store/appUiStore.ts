@@ -5,15 +5,7 @@ import type { JobId } from "@/lib/catalog";
 import { defaultLocale, setActiveLocale, type AppLocale } from "@/lib/i18n";
 
 export type AppScreen =
-  | "search"
-  | "foryou"
-  | "inbox"
-  | "board"
-  | "calendar"
-  | "insights"
-  | "profile"
-  | "studio"
-  | "settings";
+  "search" | "foryou" | "inbox" | "board" | "calendar" | "insights" | "profile" | "studio" | "settings";
 export type AppTheme = "system" | "light" | "dark";
 export type StudioTool = "tailor" | "letter" | "interview" | "review" | "outlook" | "documents";
 export type SettingsSection = "general" | "sources" | "emmy" | "notifications" | "data" | "updates" | "about";
@@ -33,6 +25,7 @@ interface AppUiState {
   compareIds: JobId[];
   compareOpen: boolean;
   applicationId: string | null;
+  newApplicationOpen: boolean;
   studio: { tool: StudioTool; jobId: JobId | null };
   settingsSection: SettingsSection;
   pendingSearch: { draft: SearchDraft; savedSearchId: string | null } | null;
@@ -127,6 +120,7 @@ function initialState(): InitialState {
     compareIds: [],
     compareOpen: false,
     applicationId: null,
+    newApplicationOpen: false,
     studio: { tool: "tailor", jobId: null },
     settingsSection: "general",
     pendingSearch: null,
@@ -139,7 +133,13 @@ export const useAppUiStore = create<AppUiState>((set) => ({
     writeStorage(welcomeStorageKey, "1");
     set({ welcomeCompleted: true });
   },
-  setScreen: (screen) => set({ screen, applicationId: null }),
+  setScreen: (screen) =>
+    set((state) => ({
+      screen,
+      applicationId: null,
+      newApplicationOpen: false,
+      ...(screen === "studio" ? { studio: { ...state.studio, jobId: state.selectedId } } : {}),
+    })),
   selectJob: (selectedId) => set({ selectedId, detailOpen: selectedId !== null ? true : false }),
   setDetailOpen: (detailOpen) => set({ detailOpen }),
   setEmmyOpen: (emmyOpen) => set({ emmyOpen }),

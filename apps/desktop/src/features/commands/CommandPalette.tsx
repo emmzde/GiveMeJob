@@ -68,7 +68,7 @@ export function CommandPalette() {
   const [query, setQuery] = useState("");
   const applications = useQuery({
     queryKey: workspaceKeys.applications,
-    queryFn: () => workspaceApi.listApplications(),
+    queryFn: () => workspaceApi.listApplications(true),
     enabled: open,
   });
   const savedSearches = useQuery({
@@ -92,7 +92,13 @@ export function CommandPalette() {
   const trimmed = query.trim();
 
   return createPortal(
-    <div className="dialog-backdrop" onMouseDown={(event) => event.target === event.currentTarget && close()}>
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={t("commandPalette")}
+      className="dialog-backdrop"
+      onMouseDown={(event) => event.target === event.currentTarget && close()}
+    >
       <Command
         aria-label={t("commandPalette")}
         className="dialog palette"
@@ -121,7 +127,11 @@ export function CommandPalette() {
           ) : null}
           <Command.Group heading={t("commandGo")}>
             {screens.map((item) => (
-              <Command.Item key={item.screen} onSelect={() => run(() => setScreen(item.screen))} value={`go ${t(item.label)}`}>
+              <Command.Item
+                key={item.screen}
+                onSelect={() => run(() => setScreen(item.screen))}
+                value={`go ${t(item.label)}`}
+              >
                 <item.icon aria-hidden="true" />
                 {t(item.label)}
                 <span className="meta">{item.shortcut}</span>
@@ -146,7 +156,12 @@ export function CommandPalette() {
               <RefreshCw aria-hidden="true" />
               {t("syncNow")}
             </Command.Item>
-            <Command.Item onSelect={() => run(() => setScreen("board"))} value="new application add">
+            <Command.Item
+              onSelect={() =>
+                run(() => useAppUiStore.setState({ screen: "board", newApplicationOpen: true, applicationId: null }))
+              }
+              value="new application add"
+            >
               <Plus aria-hidden="true" />
               {t("newApplication")}
             </Command.Item>
@@ -179,12 +194,19 @@ export function CommandPalette() {
               <DatabaseBackup aria-hidden="true" />
               {t("createBackup")}
             </Command.Item>
-            <Command.Item onSelect={() => run(() => setLanguage(language === "ru" ? "en" : "ru"))} value="language язык">
+            <Command.Item
+              onSelect={() => run(() => setLanguage(language === "ru" ? "en" : "ru"))}
+              value="language язык"
+            >
               <Languages aria-hidden="true" />
               {language === "ru" ? "Switch to English" : "Переключить на русский"}
             </Command.Item>
             {themes.map((item) => (
-              <Command.Item key={item.theme} onSelect={() => run(() => setTheme(item.theme))} value={`theme ${t(item.label)}`}>
+              <Command.Item
+                key={item.theme}
+                onSelect={() => run(() => setTheme(item.theme))}
+                value={`theme ${t(item.label)}`}
+              >
                 <item.icon aria-hidden="true" />
                 {`${t("theme")}: ${t(item.label)}`}
               </Command.Item>
@@ -212,6 +234,7 @@ export function CommandPalette() {
                           employmentTypes: saved.query.employmentTypes,
                           salaryMinUsdYear: saved.query.salaryMinUsdYear,
                           salaryKnownOnly: saved.query.salaryKnownOnly,
+                          companies: saved.query.companies ?? [],
                           sources: saved.query.sources,
                           sort: saved.query.sort,
                           freshness: saved.query.freshness ?? "open",
@@ -231,22 +254,25 @@ export function CommandPalette() {
           ) : null}
           {applications.data?.length ? (
             <Command.Group heading={t("navBoard")}>
-              {applications.data.slice(0, 60).map((application) => (
-                <Command.Item
-                  key={application.id}
-                  onSelect={() =>
-                    run(() => {
-                      setScreen("board");
-                      openApplication(application.id);
-                    })
-                  }
-                  value={`application ${application.title} ${application.company}`}
-                >
-                  <BriefcaseBusiness aria-hidden="true" />
-                  <span className="truncate">{application.title}</span>
-                  <span className="meta">{application.company}</span>
-                </Command.Item>
-              ))}
+              {applications.data
+                .filter((a) => !trimmed || (a.title + " " + a.company).toLowerCase().includes(trimmed.toLowerCase()))
+                .slice(0, 60)
+                .map((application) => (
+                  <Command.Item
+                    key={application.id}
+                    onSelect={() =>
+                      run(() => {
+                        setScreen("board");
+                        openApplication(application.id);
+                      })
+                    }
+                    value={`application ${application.title} ${application.company}`}
+                  >
+                    <BriefcaseBusiness aria-hidden="true" />
+                    <span className="truncate">{application.title}</span>
+                    <span className="meta">{application.company}</span>
+                  </Command.Item>
+                ))}
             </Command.Group>
           ) : null}
         </Command.List>

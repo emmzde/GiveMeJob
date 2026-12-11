@@ -656,8 +656,17 @@ impl LlmRouter {
         if attempts.is_empty() {
             return Err(LlmError::Unavailable);
         }
+        // Give each configured provider a chance before retrying another model
+        // on the same service. A single unavailable endpoint must not consume
+        // all four attempts when alternatives are configured.
+        let mut seen = std::collections::HashSet::new();
+        let (first, retries): (Vec<_>, Vec<_>) = attempts
+            .into_iter()
+            .partition(|attempt| seen.insert(attempt.0));
         let mut last_error = LlmError::Unavailable;
-        for (index, (provider, model, base_url, key, limit)) in attempts.into_iter().enumerate() {
+        for (index, (provider, model, base_url, key, limit)) in
+            first.into_iter().chain(retries).enumerate()
+        {
             if index >= STUDIO_MAX_ATTEMPTS {
                 break;
             }
@@ -1271,6 +1280,28 @@ mod tests {
         assert!(requests.iter().all(|request| request
             .system_prompt
             .contains("Пользователь ищет Rust-вакансии.")));
+    }
+
+    #[tokio::test]
+    async fn studio_tries_a_different_provider_before_repeating_an_endpoint() {
+        let transport = Arc::new(FakeProviderTransport::new(vec![
+            Err(LlmError::Unavailable),
+            Ok(r#"{"result":"review"}"#.to_owned()),
+        ]));
+        let router = LlmRouter::with_dependencies(
+            transport.clone(),
+            Arc::new(FakeCredentials::configured()),
+            Duration::from_secs(1),
+        )
+        .expect("router");
+        let result = router
+            .generate_structured("review", &[], &json!({"type":"object"}), 128, |data| {
+                data["result"] == "review"
+            })
+            .await
+            .expect("fallback");
+        assert_eq!(result.provider, EmmyProvider::Groq);
+        assert_eq!(transport.requests()[0].provider, EmmyProvider::Openrouter);
     }
 
     #[tokio::test]

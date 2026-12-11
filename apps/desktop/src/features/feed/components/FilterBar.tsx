@@ -28,7 +28,7 @@ import { formatNumber } from "@/lib/format";
 import { t, tf } from "@/lib/i18n";
 
 const MAX_SALARY_USD_YEAR = 10_000_000;
-export const POSTED_WITHIN_OPTIONS = [1, 3, 7, 14, 30] as const;
+const POSTED_WITHIN_OPTIONS = [1, 3, 7, 14, 30] as const;
 
 function FilterPopover({
   label,
@@ -86,7 +86,9 @@ function CheckList<T extends string>({
             <input
               checked={checked}
               className="size-3.5 accent-[var(--accent)]"
-              onChange={() => onChange(checked ? values.filter((value) => value !== option.value) : [...values, option.value])}
+              onChange={() =>
+                onChange(checked ? values.filter((value) => value !== option.value) : [...values, option.value])
+              }
               type="checkbox"
             />
             <span className="truncate">{option.label}</span>
@@ -301,13 +303,54 @@ export function FilterBar({
             className="menu-item"
             key={freshness}
             onClick={() => onChange({ ...draft, freshness })}
-            title={t(freshness === "open" ? "freshnessOpenHint" : freshness === "active" ? "freshnessActiveHint" : "freshnessAllHint")}
+            title={t(
+              freshness === "open"
+                ? "freshnessOpenHint"
+                : freshness === "active"
+                  ? "freshnessActiveHint"
+                  : "freshnessAllHint",
+            )}
             type="button"
           >
             <span className={`dot ${draft.freshness === freshness ? "dot-accent" : ""}`} aria-hidden="true" />
             {t(freshness === "open" ? "freshnessOpen" : freshness === "active" ? "freshnessActive" : "freshnessAll")}
           </button>
         ))}
+      </FilterPopover>
+      <FilterPopover activeCount={draft.companies.length} disabled={disabled} label={t("companies")}>
+        <form
+          className="flex gap-1"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const input = event.currentTarget.elements.namedItem("company") as HTMLInputElement;
+            const company = input.value.trim();
+            if (
+              company &&
+              !draft.companies.some((value) => value.toLowerCase() === company.toLowerCase()) &&
+              draft.companies.length < 20
+            ) {
+              onChange({ ...draft, companies: [...draft.companies, company] });
+              input.value = "";
+            }
+          }}
+        >
+          <input
+            className="input min-w-0 flex-1"
+            aria-label={t("company")}
+            placeholder={t("company")}
+            name="company"
+            maxLength={100}
+            required
+          />
+          <button className="btn" type="submit" disabled={draft.companies.length >= 20}>
+            {t("add")}
+          </button>
+        </form>
+        <CheckList
+          onChange={(companies) => onChange({ ...draft, companies })}
+          options={draft.companies.map((value) => ({ label: value, value }))}
+          values={draft.companies}
+        />
       </FilterPopover>
       <FilterPopover activeCount={draft.sources.length} disabled={disabled} label={t("sources")}>
         {(filterOptions.data?.sources ?? []).length === 0 ? (
@@ -331,13 +374,22 @@ export function FilterBar({
             {chips.map((chip) => (
               <span className="chip chip-accent" key={chip.id}>
                 <span>{chip.label}</span>
-                <button aria-label={`${t("removeFilter")}: ${chip.label}`} onClick={() => onChange(chip.remove(draft))} type="button">
+                <button
+                  aria-label={`${t("removeFilter")}: ${chip.label}`}
+                  onClick={() => onChange(chip.remove(draft))}
+                  type="button"
+                >
                   <X aria-hidden="true" />
                 </button>
               </span>
             ))}
           </div>
-          <button className="link-button text-[12px]" onClick={() => onChange(resetSearchFilters(draft))} title={t("clearAllFiltersHint")} type="button">
+          <button
+            className="link-button text-[12px]"
+            onClick={() => onChange(resetSearchFilters(draft))}
+            title={t("clearAllFiltersHint")}
+            type="button"
+          >
             {t("clearAllFilters")}
           </button>
         </>

@@ -1,4 +1,5 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { freshnessDot } from "@/features/feed/freshness";
 import { SearchX } from "lucide-react";
 import { useEffect, useMemo, useRef } from "react";
 
@@ -28,17 +29,9 @@ interface FeedProps {
   emptyActions?: React.ReactNode;
 }
 
-const ROW_HEIGHT = 55;
+const ROW_HEIGHT = 54;
 const VIRTUALIZATION_THRESHOLD = 60;
 const LOAD_MORE_THRESHOLD = 6;
-
-export function freshnessDot(job: Pick<JobSummary, "status" | "postedAt">): { tone: string; label: string } {
-  if (job.status === "closed") return { tone: "dot-bad", label: t("statusClosed") };
-  if (job.status === "stale") return { tone: "dot-warn", label: t("statusStale") };
-  const age = daysSince(job.postedAt);
-  if (job.status === "active" && age !== null && age <= 14) return { tone: "dot-good", label: t("statusFresh") };
-  return { tone: "", label: job.status === "active" ? t("statusActive") : t("statusUnknown") };
-}
 
 function isNewJob(job: JobSummary): boolean {
   const seen = daysSince(job.firstSeenAt);
@@ -88,7 +81,7 @@ export function JobRow({
           </span>
         </span>
         <span className="job-row-col job-row-location">{job.locationText || "—"}</span>
-        <span className="job-row-col job-row-salary" data-empty={salary === null}>
+        <span className="job-row-col job-row-salary" title={salary ?? undefined} data-empty={salary === null}>
           {salary ?? t("salaryNotSpecified")}
         </span>
         <MatchScore {...matchProps} />
@@ -150,6 +143,11 @@ export function Feed({
     initialRect: { height: 720, width: 720 },
     overscan: 8,
   });
+  const firstId = jobs[0]?.id;
+  useEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    requestedCursor.current = null;
+  }, [firstId]);
   const virtualRows = virtualizer.getVirtualItems();
   const lastIndex = virtualRows.at(-1)?.index;
 
@@ -183,7 +181,8 @@ export function Feed({
       if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       const isArrow = event.key === "ArrowDown" || event.key === "ArrowUp";
       if (isArrow && !scrollRef.current?.contains(document.activeElement)) return;
-      const delta = event.key === "j" || event.key === "ArrowDown" ? 1 : event.key === "k" || event.key === "ArrowUp" ? -1 : 0;
+      const delta =
+        event.key === "j" || event.key === "ArrowDown" ? 1 : event.key === "k" || event.key === "ArrowUp" ? -1 : 0;
       if (delta === 0 || jobs.length === 0) return;
       event.preventDefault();
       const current = jobs.findIndex((job) => job.id === selectedId);
@@ -208,7 +207,11 @@ export function Feed({
         compared={compareIds.includes(job.id)}
         index={index}
         job={job}
-        matchProps={{ breakdown: matches.byJobId.get(job.id), hasProfile: matches.hasProfile, isLoading: matches.isPending }}
+        matchProps={{
+          breakdown: matches.byJobId.get(job.id),
+          hasProfile: matches.hasProfile,
+          isLoading: matches.isPending,
+        }}
         onSelect={() => selectJob(job.id)}
         selected={selectedId === job.id}
         tabIndex={selectedId === job.id || (selectedId === null && index === 0) ? 0 : -1}
@@ -229,7 +232,13 @@ export function Feed({
       ) : null}
       {jobs.length > 0 ? (
         virtualize ? (
-          <div aria-label={t("jobsList")} className="relative w-full" data-virtualized="true" role="list" style={{ height: virtualizer.getTotalSize() }}>
+          <div
+            aria-label={t("jobsList")}
+            className="relative w-full"
+            data-virtualized="true"
+            role="list"
+            style={{ height: virtualizer.getTotalSize() }}
+          >
             {virtualRows.map((virtualRow) => {
               const job = jobs[virtualRow.index];
               return (
@@ -237,7 +246,7 @@ export function Feed({
                   className="absolute left-0 top-0 w-full"
                   data-index={virtualRow.index}
                   key={virtualRow.key}
-                  ref={virtualizer.measureElement}
+
                   role="presentation"
                   style={{ transform: `translateY(${virtualRow.start}px)` }}
                 >

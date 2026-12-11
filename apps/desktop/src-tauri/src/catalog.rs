@@ -412,6 +412,12 @@ impl CatalogPaths {
             .map_err(|_| CatalogFailure::OpenFailed)?
             .join("GiveMeJob!")
             .join("data");
+        // Isolate a full development run alongside the test user database.
+        #[cfg(debug_assertions)]
+        let root = std::env::var_os("GIVEMEJOB_DEV_LIBRARY_DIR")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or(root);
         let destination = root.join(&manifest.sqlite_file);
         let archive = app
             .path()

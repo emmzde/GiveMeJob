@@ -383,36 +383,31 @@ pub(crate) fn market_overview(
     let seniority_counts = grouped("job.seniority", 12)?;
     let country_counts = grouped("job.country", 15)?;
     let now = now_unix();
-    let weekly_start = week_start(now) - 11 * 7 * DAY_SECONDS;
-    let weekly_rows = {
-        let library = is_library(connection);
-        let date_column = if library {
-            "meta.first_seen_at"
-        } else {
-            "job.posted_at"
-        };
-        let join = if library {
-            "JOIN job_meta AS meta ON meta.job_id = scope.id"
-        } else {
-            ""
-        };
-        let sql = format!(
-            "WITH scope AS MATERIALIZED ({}) SELECT {date_column}, 1 FROM scope JOIN jobs AS job ON job.id = scope.id {join}
-             WHERE {date_column} >= ?",
+    // Use posting dates, not the import date shared by the whole offline seed.
+    // Anchor the window to the newest posting in scope, including older snapshots.
+    let days = query_pairs(
+        connection,
+        &format!(
+            "WITH scope AS MATERIALIZED ({}) SELECT substr(job.posted_at, 1, 10), count(*)
+             FROM scope JOIN jobs AS job ON job.id = scope.id
+             WHERE job.posted_at IS NOT NULL GROUP BY 1",
             scope.sql
-        );
-        let mut params = scope.params.clone();
-        params.push(Value::Text(unix_to_rfc3339(weekly_start)));
-        query_pairs(connection, &sql, &params)?
-    };
+        ),
+        &scope.params,
+    )?;
+    let posts = days
+        .into_iter()
+        .filter_map(|(date, count)| crate::timeutil::parse_iso8601(&date).map(|ts| (ts, count)))
+        .filter(|(ts, _)| *ts <= now)
+        .collect::<Vec<_>>();
+    let latest = posts.iter().map(|(ts, _)| *ts).max().unwrap_or(now);
+    let weekly_start = week_start(latest) - 11 * 7 * DAY_SECONDS;
     let mut weekly: BTreeMap<i64, u64> = (0..12)
         .map(|week| (weekly_start + week * 7 * DAY_SECONDS, 0))
         .collect();
-    for (timestamp, _) in weekly_rows {
-        if let Some(seconds) = crate::timeutil::parse_iso8601(&timestamp) {
-            if let Some(count) = weekly.get_mut(&week_start(seconds)) {
-                *count += 1;
-            }
+    for (ts, count) in posts {
+        if let Some(total) = weekly.get_mut(&week_start(ts)) {
+            *total += count;
         }
     }
     Ok(MarketOverview {

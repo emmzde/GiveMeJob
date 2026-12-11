@@ -26,6 +26,7 @@ function draftFor(saved: SavedSearch): SearchDraft {
     employmentTypes: saved.query.employmentTypes,
     salaryMinUsdYear: saved.query.salaryMinUsdYear,
     salaryKnownOnly: saved.query.salaryKnownOnly,
+    companies: saved.query.companies ?? [],
     sources: saved.query.sources,
     sort: saved.query.sort,
     freshness: saved.query.freshness ?? "open",
@@ -92,7 +93,11 @@ export function InboxScreen() {
             <RefreshCw aria-hidden="true" />
             {t("alertsCheckNow")}
           </Button>
-          <Button disabled={!saved.data?.some((item) => item.unread > 0)} onClick={() => markRead.mutate(undefined)} size="sm">
+          <Button
+            disabled={!saved.data?.some((item) => item.unread > 0)}
+            onClick={() => markRead.mutate(undefined)}
+            size="sm"
+          >
             <CheckCheck aria-hidden="true" />
             {t("alertsMarkAllRead")}
           </Button>
@@ -126,7 +131,11 @@ export function InboxScreen() {
                 onClick={() => setSelected(item.id)}
                 type="button"
               >
-                {item.notify ? <Bell aria-hidden="true" className="mt-0.5" /> : <BellOff aria-hidden="true" className="mt-0.5" />}
+                {item.notify ? (
+                  <Bell aria-hidden="true" className="mt-0.5" />
+                ) : (
+                  <BellOff aria-hidden="true" className="mt-0.5" />
+                )}
                 <span className="grid min-w-0 flex-1 gap-0.5">
                   <span className="nav-label">{item.name}</span>
                   <span className="truncate text-[11.5px] text-[var(--text-tertiary)]">
@@ -172,7 +181,13 @@ export function InboxScreen() {
                       {t("alertsMarkRead")}
                     </Button>
                   ) : null}
-                  <Button aria-label={t("delete")} icon onClick={() => remove.mutate(current.id)} size="sm" variant="ghost">
+                  <Button
+                    aria-label={t("delete")}
+                    icon
+                    onClick={() => remove.mutate(current.id)}
+                    size="sm"
+                    variant="ghost"
+                  >
                     <Trash2 aria-hidden="true" />
                   </Button>
                 </span>
@@ -204,7 +219,9 @@ export function InboxScreen() {
               </div>
             </div>
           ) : null}
-          {jobInList ? <JobDetail active jobId={selectedJob} key={selectedJob} onClose={() => selectJob(null)} /> : null}
+          {jobInList ? (
+            <JobDetail active jobId={selectedJob} key={selectedJob} onClose={() => selectJob(null)} />
+          ) : null}
         </div>
       )}
     </section>

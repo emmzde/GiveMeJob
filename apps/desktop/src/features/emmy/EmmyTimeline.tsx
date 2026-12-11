@@ -1,15 +1,5 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import {
-  Bookmark,
-  Check,
-  CircleAlert,
-  Clock3,
-  FileSearch,
-  GitCompareArrows,
-  Search,
-  Sparkles,
-  X,
-} from "lucide-react";
+import { Bookmark, Check, CircleAlert, Clock3, FileSearch, GitCompareArrows, Search, Sparkles, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -17,14 +7,7 @@ import { EmmyComparisonTable } from "@/features/emmy/EmmyComparisonTable";
 import { EmmyJobCard } from "@/features/emmy/EmmyJobCard";
 import { EmmyAvatar } from "@/features/emmy/EmmyAvatar";
 import type { JobId } from "@/lib/catalog";
-import type {
-  EmmyMessage,
-  EmmyStateEvent,
-  EmmyToolCall,
-  EmmyToolResult,
-  LlmError,
-  ShortlistPreview,
-} from "@/lib/emmy";
+import type { EmmyMessage, EmmyStateEvent, EmmyToolCall, EmmyToolResult, LlmError, ShortlistPreview } from "@/lib/emmy";
 import { t } from "@/lib/i18n";
 
 type TimelineItem =
@@ -94,7 +77,9 @@ function SimpleTimeline({ items, ...props }: { items: TimelineItem[] } & Timelin
       role="log"
     >
       <div className="space-y-4">
-        {items.map((item) => <TimelineItemView item={item} key={item.key} {...props} />)}
+        {items.map((item) => (
+          <TimelineItemView item={item} key={item.key} {...props} />
+        ))}
       </div>
     </div>
   );
@@ -161,8 +146,10 @@ function TimelineItemView({
     case "tool":
       return (
         <ToolActivity
-          busy={message.content.result.type === "set_shortlist"
-            && confirmationPending === message.content.result.preview.confirmationId}
+          busy={
+            message.content.result.type === "set_shortlist" &&
+            confirmationPending === message.content.result.preview.confirmationId
+          }
           call={message.content.call}
           onConfirm={onConfirm}
           result={message.content.result}
@@ -200,24 +187,27 @@ function AssistantMessage({
     <div className="flex items-start gap-2">
       <EmmyAvatar className="mt-0.5 size-8 shrink-0" state={revealing ? "thinking" : "idle"} />
       <div className="min-w-0 flex-1">
-        <StreamingCopy active={revealing} key={revealing ? "streaming" : "complete"} onComplete={onComplete} text={content.text} />
+        <StreamingCopy
+          active={revealing}
+          key={revealing ? "streaming" : "complete"}
+          onComplete={onComplete}
+          text={content.text}
+        />
         {!revealing ? (
           <div className="emmy-answer-attachments">
             {content.jobCards.length > 0 ? (
-              <div className="mt-2 border-y border-[var(--border)]">
+              <div className="mt-2 border-y border-[var(--line)]">
                 {content.jobCards.map((job) => (
                   <EmmyJobCard job={job} key={job.id} onOpen={() => onOpenJob(job.id)} />
                 ))}
               </div>
             ) : null}
-            {content.comparison ? (
-              <EmmyComparisonTable comparison={content.comparison} onOpen={onOpenJob} />
-            ) : null}
+            {content.comparison ? <EmmyComparisonTable comparison={content.comparison} onOpen={onOpenJob} /> : null}
             {content.quickReplies.length > 0 ? (
               <div className="mt-2 flex flex-wrap gap-1.5" role="group" aria-label={t("emmyQuickReplies")}>
                 {content.quickReplies.map((reply) => (
                   <button
-                    className="rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface-0)] px-2.5 py-1.5 text-left text-xs leading-4 text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text)]"
+                    className="rounded-[var(--r-2)] border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1.5 text-left text-xs leading-4 text-[var(--text-secondary)] hover:border-[var(--line-strong)] hover:text-[var(--text)]"
                     key={reply}
                     onClick={() => onQuickReply(reply)}
                     type="button"
@@ -288,7 +278,7 @@ function StreamingCopy({ active, onComplete, text }: { active: boolean; onComple
 function UserBubble({ text }: { text: string }) {
   return (
     <div className="flex justify-end">
-      <p className="max-w-[88%] whitespace-pre-wrap break-words rounded-[var(--radius-md)] bg-[var(--accent-muted)] px-3 py-2 text-[13px] leading-[1.55] text-[var(--text)]">
+      <p className="max-w-[88%] whitespace-pre-wrap break-words rounded-[var(--r-2)] bg-[var(--accent-soft)] px-3 py-2 text-[13px] leading-[1.55] text-[var(--text)]">
         {text}
       </p>
     </div>
@@ -297,7 +287,10 @@ function UserBubble({ text }: { text: string }) {
 
 function Notice({ error }: { error: LlmError }) {
   return (
-    <div className="flex items-start gap-2 rounded-[var(--radius-md)] border border-[var(--warning-border)] bg-[var(--warning-muted)] p-2.5 text-[13px] leading-[1.55] text-[var(--warning)]" role="status">
+    <div
+      className="flex items-start gap-2 rounded-[var(--r-2)] border border-[var(--line)] bg-[var(--warn-soft)] p-2.5 text-[13px] leading-[1.55] text-[var(--warn)]"
+      role="status"
+    >
       <CircleAlert aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
       <span>{errorLabel(error)}</span>
     </div>
@@ -356,7 +349,7 @@ function ToolActivity({
 }) {
   const preview = result.type === "set_shortlist" ? result.preview : null;
   return (
-    <div className="rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface-1)] p-2.5">
+    <div className="rounded-[var(--r-2)] border border-[var(--line)] bg-[var(--surface)] p-2.5">
       <div className="flex items-center gap-2 text-xs leading-4 text-[var(--text-secondary)]">
         <ToolGlyph name={call.name} />
         <span className="font-medium">{toolLabel(call.name)}</span>
@@ -365,26 +358,44 @@ function ToolActivity({
         ) : preview?.status === "cancelled" ? (
           <X aria-hidden="true" className="ml-auto size-3.5 text-[var(--text-tertiary)]" />
         ) : (
-          <Check aria-hidden="true" className="ml-auto size-3.5 text-[var(--positive)]" />
+          <Check aria-hidden="true" className="ml-auto size-3.5 text-[var(--good)]" />
         )}
       </div>
       <p className="mt-1 text-[11px] leading-4 text-[var(--text-tertiary)]">{toolResultLabel(result)}</p>
       {preview ? (
-        <div className="mt-2 border-t border-[var(--border)] pt-2">
+        <div className="mt-2 border-t border-[var(--line)] pt-2">
           <p className="text-[13px] font-medium leading-5 text-[var(--text)]">{preview.job.title}</p>
-          <p className="mt-0.5 text-[11px] leading-4 text-[var(--text-tertiary)]">{preview.job.company} · {preview.job.attribution}</p>
+          <p className="mt-0.5 text-[11px] leading-4 text-[var(--text-tertiary)]">
+            {preview.job.company} · {preview.job.attribution}
+          </p>
           {preview.status === "pending" ? (
             <div className="mt-2 flex gap-2">
-              <Button className="h-7 px-2 text-xs" disabled={busy} onClick={() => onConfirm(preview, true)} type="button" variant="accent">
+              <Button
+                className="h-7 px-2 text-xs"
+                disabled={busy}
+                onClick={() => onConfirm(preview, true)}
+                type="button"
+                variant="primary"
+              >
                 {preview.saved ? t("emmyConfirmSave") : t("emmyConfirmRemove")}
               </Button>
-              <Button className="h-7 px-2 text-xs" disabled={busy} onClick={() => onConfirm(preview, false)} type="button" variant="ghost">
+              <Button
+                className="h-7 px-2 text-xs"
+                disabled={busy}
+                onClick={() => onConfirm(preview, false)}
+                type="button"
+                variant="ghost"
+              >
                 {t("cancel")}
               </Button>
             </div>
           ) : (
             <p className="mt-2 flex items-center gap-1 text-[10px] text-[var(--text-secondary)]" role="status">
-              {preview.status === "confirmed" ? <Check aria-hidden="true" className="size-3 text-[var(--positive)]" /> : <X aria-hidden="true" className="size-3" />}
+              {preview.status === "confirmed" ? (
+                <Check aria-hidden="true" className="size-3 text-[var(--good)]" />
+              ) : (
+                <X aria-hidden="true" className="size-3" />
+              )}
               {preview.status === "confirmed" ? t("emmyConfirmationDone") : t("emmyConfirmationCancelled")}
             </p>
           )}
@@ -396,43 +407,66 @@ function ToolActivity({
 
 function ToolGlyph({ name }: { name: EmmyToolCall["name"] }) {
   switch (name) {
-    case "search_jobs": return <Search aria-hidden="true" className="size-3.5 text-[var(--text-tertiary)]" />;
-    case "get_job": return <FileSearch aria-hidden="true" className="size-3.5 text-[var(--text-tertiary)]" />;
-    case "compare_jobs": return <GitCompareArrows aria-hidden="true" className="size-3.5 text-[var(--text-tertiary)]" />;
-    case "get_match_breakdown": return <Sparkles aria-hidden="true" className="size-3.5 text-[var(--text-tertiary)]" />;
-    case "set_shortlist": return <Bookmark aria-hidden="true" className="size-3.5 text-[var(--text-tertiary)]" />;
+    case "search_jobs":
+      return <Search aria-hidden="true" className="size-3.5 text-[var(--text-tertiary)]" />;
+    case "get_job":
+      return <FileSearch aria-hidden="true" className="size-3.5 text-[var(--text-tertiary)]" />;
+    case "compare_jobs":
+      return <GitCompareArrows aria-hidden="true" className="size-3.5 text-[var(--text-tertiary)]" />;
+    case "get_match_breakdown":
+      return <Sparkles aria-hidden="true" className="size-3.5 text-[var(--text-tertiary)]" />;
+    case "set_shortlist":
+      return <Bookmark aria-hidden="true" className="size-3.5 text-[var(--text-tertiary)]" />;
   }
 }
 
 function toolLabel(name: EmmyToolCall["name"]): string {
   switch (name) {
-    case "search_jobs": return t("emmyToolSearch");
-    case "get_job": return t("emmyToolGetJob");
-    case "compare_jobs": return t("emmyToolCompare");
-    case "get_match_breakdown": return t("emmyToolMatch");
-    case "set_shortlist": return t("emmyToolShortlist");
+    case "search_jobs":
+      return t("emmyToolSearch");
+    case "get_job":
+      return t("emmyToolGetJob");
+    case "compare_jobs":
+      return t("emmyToolCompare");
+    case "get_match_breakdown":
+      return t("emmyToolMatch");
+    case "set_shortlist":
+      return t("emmyToolShortlist");
   }
 }
 
 function toolResultLabel(result: EmmyToolResult): string {
   switch (result.type) {
-    case "search_jobs": return `${result.items.length} ${t("resultsFound")}`;
-    case "get_job": return t("emmyToolJobLoaded");
-    case "compare_jobs": return `${t("emmyToolCompared")} ${result.comparison.rows.length}`;
-    case "get_match_breakdown": return result.breakdown ? `${result.breakdown.score}% ${t("matchLabel")}` : t("matchUnavailable");
-    case "set_shortlist": return result.preview.saved ? t("emmyShortlistPreviewSave") : t("emmyShortlistPreviewRemove");
+    case "search_jobs":
+      return `${result.items.length} ${t("resultsFound")}`;
+    case "get_job":
+      return t("emmyToolJobLoaded");
+    case "compare_jobs":
+      return `${t("emmyToolCompared")} ${result.comparison.rows.length}`;
+    case "get_match_breakdown":
+      return result.breakdown ? `${result.breakdown.score}% ${t("matchLabel")}` : t("matchUnavailable");
+    case "set_shortlist":
+      return result.preview.saved ? t("emmyShortlistPreviewSave") : t("emmyShortlistPreviewRemove");
   }
 }
 
 function errorLabel(error: LlmError): string {
   switch (error.code) {
-    case "rate_limit": return t("emmyErrorRateLimit");
-    case "timeout": return t("emmyErrorTimeout");
-    case "transport": return t("emmyErrorTransport");
-    case "schema": return t("emmyErrorSchema");
-    case "unavailable": return t("emmyErrorUnavailable");
-    case "tool_limit": return t("emmyErrorToolLimit");
-    case "invalid_request": return t("emmyErrorInvalidRequest");
-    case "local": return t("emmyErrorLocal");
+    case "rate_limit":
+      return t("emmyErrorRateLimit");
+    case "timeout":
+      return t("emmyErrorTimeout");
+    case "transport":
+      return t("emmyErrorTransport");
+    case "schema":
+      return t("emmyErrorSchema");
+    case "unavailable":
+      return t("emmyErrorUnavailable");
+    case "tool_limit":
+      return t("emmyErrorToolLimit");
+    case "invalid_request":
+      return t("emmyErrorInvalidRequest");
+    case "local":
+      return t("emmyErrorLocal");
   }
 }

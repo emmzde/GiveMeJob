@@ -4,6 +4,7 @@ import type { DragEvent, KeyboardEvent } from "react";
 
 import { useAppUiStore } from "@/app/store/appUiStore";
 import { Button } from "@/components/ui/button";
+import { CompanyAvatar } from "@/components/ui/company-avatar";
 import { EmptyState, Segmented, Tabs } from "@/components/ui/controls";
 import { ApplicationDrawer } from "@/features/board/ApplicationDrawer";
 import { useApplications, useUpdateApplication } from "@/features/board/hooks";
@@ -63,7 +64,10 @@ function Card({
       onKeyDown={onKeyDown}
       type="button"
     >
-      <span className="board-card-title">{normalizeJobTitle(application.title)}</span>
+      <span className="board-card-title">
+        <CompanyAvatar name={application.company} />
+        {normalizeJobTitle(application.title)}
+      </span>
       <span className="board-card-company">
         {application.company}
         {application.location ? <span className="faint"> · {application.location}</span> : null}
@@ -100,7 +104,9 @@ export function BoardScreen() {
   const applicationId = useAppUiStore((state) => state.applicationId);
   const openApplication = useAppUiStore((state) => state.openApplication);
   const [view, setView] = useState<View>("board");
-  const [newOpen, setNewOpen] = useState(false);
+  const newOpen = useAppUiStore((s) => s.newApplicationOpen);
+  const setNewOpen = (newApplicationOpen: boolean) => useAppUiStore.setState({ newApplicationOpen });
+  const [filter, setFilter] = useState("");
   const [newStage, setNewStage] = useState<Stage>("saved");
   const [showArchived, setShowArchived] = useState(false);
   const [dragId, setDragId] = useState<string | null>(null);
@@ -169,7 +175,8 @@ export function BoardScreen() {
   function onDrop(event: DragEvent<HTMLDivElement>, stage: Stage): void {
     event.preventDefault();
     const application = visible.find((item) => item.id === dragId);
-    if (application) moveTo(application, stage, dropTarget?.stage === stage ? dropTarget.index : (columns.get(stage) ?? []).length);
+    if (application)
+      moveTo(application, stage, dropTarget?.stage === stage ? dropTarget.index : (columns.get(stage) ?? []).length);
     setDragId(null);
     setDropTarget(null);
   }
@@ -183,15 +190,25 @@ export function BoardScreen() {
         <span className="screen-subtitle">{tf("applicationsCount", { count: total })}</span>
         <div className="screen-actions">
           {view === "board" ? (
-            <Segmented
-              label={t("boardFilter")}
-              onChange={(value) => setShowArchived(value === "archived")}
-              options={[
-                { value: "active", label: t("boardActive") },
-                { value: "archived", label: t("boardArchived") },
-              ]}
-              value={showArchived ? "archived" : "active"}
-            />
+            <>
+              <input
+                className="input board-filter"
+                type="search"
+                aria-label={t("boardFilter")}
+                placeholder={t("boardFilter")}
+                value={filter}
+                onChange={(e) => setFilter(e.target.value)}
+              />
+              <Segmented
+                label={t("boardFilter")}
+                onChange={(value) => setShowArchived(value === "archived")}
+                options={[
+                  { value: "active", label: t("boardActive") },
+                  { value: "archived", label: t("boardArchived") },
+                ]}
+                value={showArchived ? "archived" : "active"}
+              />
+            </>
           ) : null}
           <Button
             aria-keyshortcuts="N"
@@ -207,7 +224,7 @@ export function BoardScreen() {
           </Button>
         </div>
       </header>
-      <Tabs
+      <Tabs<View>
         label={t("boardViews")}
         onChange={setView}
         options={[
@@ -255,7 +272,11 @@ export function BoardScreen() {
           {STAGES.map((stage) => {
             const list = columns.get(stage) ?? [];
             const target = dropTarget?.stage === stage ? dropTarget.index : null;
-            const shown = list.filter((item) => item.id !== dragId || target === null);
+            const shown = list.filter(
+              (item) =>
+                (item.id !== dragId || target === null) &&
+                (item.title + " " + item.company).toLowerCase().includes(filter.trim().toLowerCase()),
+            );
             return (
               <div
                 aria-label={`${stageLabel(stage)}: ${list.length}`}
@@ -272,7 +293,7 @@ export function BoardScreen() {
                 <div className="board-column-head">
                   <span className="stage-dot" data-stage={stage} aria-hidden="true" />
                   <span>{stageLabel(stage)}</span>
-                  <span className="count">{list.length}</span>
+                  <span className="count">{filter ? shown.length : list.length}</span>
                   <Button
                     aria-label={`${t("addTo")} ${stageLabel(stage)}`}
                     icon
@@ -309,7 +330,9 @@ export function BoardScreen() {
                   ))}
                   {target !== null && target >= shown.length && dragId ? <div className="drop-line" /> : null}
                   {list.length === 0 && target === null ? (
-                    <p className="m-0 px-2 py-3 text-center text-[12px] text-[var(--text-tertiary)]">{t("boardColumnEmpty")}</p>
+                    <p className="m-0 px-2 py-3 text-center text-[12px] text-[var(--text-tertiary)]">
+                      {t("boardColumnEmpty")}
+                    </p>
                   ) : null}
                 </div>
               </div>
@@ -318,7 +341,12 @@ export function BoardScreen() {
         </div>
       )}
       {applicationId ? <ApplicationDrawer applicationId={applicationId} onClose={() => openApplication(null)} /> : null}
-      <NewApplicationDialog initialStage={newStage} key={newStage + String(newOpen)} onClose={() => setNewOpen(false)} open={newOpen} />
+      <NewApplicationDialog
+        initialStage={newStage}
+        key={newStage + String(newOpen)}
+        onClose={() => setNewOpen(false)}
+        open={newOpen}
+      />
     </section>
   );
 }

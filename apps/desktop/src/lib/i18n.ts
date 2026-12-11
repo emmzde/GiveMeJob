@@ -171,7 +171,7 @@ const messages = {
     commandPlaceholder: "Вакансии, команды или настройки…",
     catalogOfflineStatus: "Локальный каталог",
     profileTitle: "Профиль поиска",
-    profilePrivacy: "Профиль хранится локально и не отправляется в сеть.",
+    profilePrivacy: "Профиль хранится на этом устройстве.",
     profileEmpty: "Профиль пока не заполнен",
     profileEmptyHint: "Добавьте роли, навыки и предпочтения, чтобы видеть локальное объяснимое совпадение.",
     createProfile: "Создать профиль",
@@ -192,7 +192,7 @@ const messages = {
     profileInvalid: "Проверьте заполненные поля профиля.",
     profileRetry: "Повторить загрузку",
     profileRolesError: "Добавьте не больше пяти уникальных ролей до 100 символов.",
-    profileSkillsError: "Выберите не больше 50 уникальных навыков из каталога.",
+    profileSkillsError: "Выберите не больше 80 уникальных навыков.",
     profileSeniorityError: "Выберите грейд из списка.",
     profileCountryError: "Название страны должно быть короче 100 символов.",
     profileCityError: "Название города должно быть короче 100 символов.",
@@ -201,8 +201,9 @@ const messages = {
     profileNoValue: "Не указано",
     settingsTitle: "Настройки",
     settingsGroupEmmy: "Emmy и ИИ",
-    settingsEmmyBuiltInHint: "Сейчас Emmy работает на встроенных моделях. Подключите свой API, чтобы выбрать модель и не зависеть от лимитов.",
-    settingsEmmyBuiltIn: "Встроенные модели",
+    settingsEmmyBuiltInHint:
+      "Emmy использует подключённых провайдеров. Для конкретной модели настройте собственное подключение.",
+    settingsEmmyBuiltIn: "Провайдеры подключены",
     settingsEmmyOffHint: "Укажите адрес API и модель — и Emmy начнёт отвечать.",
     settingsEmmyOnHint: "Отвечает через",
     settingsPresets: "Быстрая настройка",
@@ -216,7 +217,8 @@ const messages = {
     catalogVersion: "Версия каталога",
     catalogSnapshotDate: "Дата среза",
     emmyOfflineTitle: "Emmy спит без подключения",
-    emmyOfflineDescription: "Добавьте хотя бы один API-ключ в настройках. Каталог, профиль и избранное продолжат работать без сети.",
+    emmyOfflineDescription:
+      "Добавьте хотя бы один API-ключ в настройках. Каталог, профиль и избранное продолжат работать без сети.",
     emmyInputPlaceholder: "Спросите Emmy о чём угодно…",
     emmyOfflineInputPlaceholder: "Сначала подключите AI-провайдера",
     closeEmmy: "Закрыть Emmy",
@@ -246,9 +248,11 @@ const messages = {
     emmyPanelLabel: "Панель Emmy",
     emmyUnavailable: "AI-провайдер не настроен",
     emmyCredentials: "API для Emmy",
-    emmyCredentialsDescription: "Подключите любой AI API с OpenAI-совместимым интерфейсом. Адрес и модель задаются вручную, ключ хранится только в Windows Credential Manager.",
+    emmyCredentialsDescription:
+      "Подключите любой AI API с OpenAI-совместимым интерфейсом. Адрес и модель задаются вручную, ключ хранится только в Windows Credential Manager.",
     emmyCustomApiTitle: "Универсальное подключение",
-    emmyCustomApiDescription: "Работает с облачными API, локальными моделями, Ollama, LM Studio и другими совместимыми серверами.",
+    emmyCustomApiDescription:
+      "Работает с облачными API, локальными моделями, Ollama, LM Studio и другими совместимыми серверами.",
     emmyCustomApiNotConfigured: "Не подключено",
     emmyBaseUrl: "Base URL",
     emmyModel: "Модель",
@@ -573,8 +577,8 @@ const englishV1Messages = {
   profileNoValue: "Not specified",
   settingsTitle: "Settings",
   settingsGroupEmmy: "Emmy & AI",
-  settingsEmmyBuiltInHint: "Emmy is running on built-in models. Connect your own API to pick the model and avoid shared limits.",
-  settingsEmmyBuiltIn: "Built-in models",
+  settingsEmmyBuiltInHint: "Emmy uses configured providers. Set up a custom connection to choose a specific model.",
+  settingsEmmyBuiltIn: "Providers connected",
   settingsEmmyOffHint: "Add an API address and model and Emmy will start answering.",
   settingsEmmyOnHint: "Answers via",
   settingsPresets: "Quick setup",
@@ -618,7 +622,8 @@ const englishV1Messages = {
   emmyPanelLabel: "Emmy AI assistant",
   emmyUnavailable: "Emmy is unavailable",
   emmyCredentials: "Emmy API",
-  emmyCredentialsDescription: "Connect any AI API with an OpenAI-compatible interface. Set the address and model manually; the key stays in Windows Credential Manager.",
+  emmyCredentialsDescription:
+    "Connect any AI API with an OpenAI-compatible interface. Set the address and model manually; the key stays in Windows Credential Manager.",
   emmyCustomApiTitle: "Universal connection",
   emmyCustomApiDescription: "Works with cloud APIs, local models, Ollama, LM Studio, and other compatible servers.",
   emmyCustomApiNotConfigured: "Not connected",
@@ -695,11 +700,11 @@ const englishV1Messages = {
   selectedMany: "selected",
   salaryFrom: "from",
   salaryTo: "to",
-  salaryPerDay: "per day",
-  salaryPerHour: "per hour",
-  salaryPerMonth: "per month",
-  salaryPerWeek: "per week",
-  salaryPerYear: "per year",
+  salaryPerDay: "/day",
+  salaryPerHour: "/hr",
+  salaryPerMonth: "/mo",
+  salaryPerWeek: "/wk",
+  salaryPerYear: "/yr",
   catalogWindowsOnly: "Available in the Windows application",
   saveToShortlist: "Save to shortlist",
   removeFromShortlist: "Remove from shortlist",
@@ -770,7 +775,5 @@ export function t(key: MessageKey, locale: AppLocale = activeLocale): string {
 
 /** Translates and fills `{name}` placeholders. */
 export function tf(key: MessageKey, values: Record<string, string | number>, locale: AppLocale = activeLocale): string {
-  return t(key, locale).replace(/\{(\w+)\}/g, (match, name: string) =>
-    name in values ? String(values[name]) : match,
-  );
+  return t(key, locale).replace(/\{(\w+)\}/g, (match, name: string) => (name in values ? String(values[name]) : match));
 }

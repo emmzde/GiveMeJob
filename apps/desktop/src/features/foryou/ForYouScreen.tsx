@@ -5,7 +5,7 @@ import { useAppUiStore } from "@/app/store/appUiStore";
 import { Button } from "@/components/ui/button";
 import { CompanyAvatar } from "@/components/ui/company-avatar";
 import { EmptyState } from "@/components/ui/controls";
-import { freshnessDot } from "@/features/feed/components/Feed";
+import { freshnessDot } from "@/features/feed/freshness";
 import { formatSalaryRange, normalizeJobTitle, normalizeSkillLabel } from "@/features/feed/jobPresentation";
 import { remoteModeLabels } from "@/features/feed/searchLabels";
 import { JobDetail } from "@/features/job/components/JobDetail";
@@ -87,11 +87,15 @@ export function ForYouScreen() {
                         >
                           <CompanyAvatar name={item.job.company} />
                           <div className="grid min-w-0 gap-1">
-                            <span className="truncate text-[13px] font-medium">{normalizeJobTitle(item.job.title)}</span>
+                            <span className="truncate text-[13px] font-medium">
+                              {normalizeJobTitle(item.job.title)}
+                            </span>
                             <span className="flex min-w-0 gap-2 text-[12px] text-[var(--text-secondary)]">
                               <span className="truncate">{item.job.company}</span>
                               <span className="faint truncate">{item.job.locationText}</span>
-                              {item.job.remoteMode ? <span className="faint">{remoteModeLabels[item.job.remoteMode]}</span> : null}
+                              {item.job.remoteMode ? (
+                                <span className="faint">{remoteModeLabels[item.job.remoteMode]}</span>
+                              ) : null}
                             </span>
                             <div className="chips mt-1">
                               {item.matched.slice(0, 6).map((skill) => (
@@ -110,12 +114,16 @@ export function ForYouScreen() {
                             <span className="score-number text-[16px]" data-level={matchLevel(item.score)}>
                               {item.score}
                             </span>
-                            <span className="text-[var(--text-secondary)] tabular">{formatSalaryRange(item.job) ?? ""}</span>
+                            <span className="text-[var(--text-secondary)] tabular">
+                              {formatSalaryRange(item.job) ?? ""}
+                            </span>
                             <span className="flex items-center gap-1.5 text-[var(--text-tertiary)]">
                               <span className={`dot ${dot.tone}`} aria-hidden="true" />
                               {formatAge(item.job.postedAt ?? item.job.firstSeenAt)}
                             </span>
-                            {item.blockers > 0 ? <span className="badge badge-bad">{tf("blockersCount", { count: item.blockers })}</span> : null}
+                            {item.blockers > 0 ? (
+                              <span className="badge badge-bad">{tf("blockersCount", { count: item.blockers })}</span>
+                            ) : null}
                           </div>
                         </div>
                       </li>

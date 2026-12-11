@@ -2,14 +2,17 @@
 
 All notable changes to GiveMeJob! are documented in this file.
 
-## [Unreleased] - 2.0 in progress
+## [2.0.0] - 2026-12-12
 
-Work in progress; not released and not yet buildable as a whole. The Rust core is
-complete and tested (185 tests, clippy clean); the redesigned frontend is about half
-written and does not compile yet. Status per requirement and the remaining plan:
-[docs/V2_PLAN.md](docs/V2_PLAN.md).
+See the [desktop tour](docs/screenshots/v2/tour.mp4) and
+[verification notes](docs/V2_VERIFICATION.md) for this build.
 
-### Added (core)
+### Added
+
+- English and Russian onboarding, separate network permissions, a command palette,
+  keyboard shortcuts, light and dark themes, and seven settings sections.
+- A searchable application board with keyboard and drag-and-drop controls,
+  a calendar, interactive reporting and local document history.
 
 - Live job library built from the frozen catalog on first launch, with de-duplication,
   `active` / `stale` / `closed` lifecycle and per-posting freshness data.
@@ -30,6 +33,14 @@ written and does not compile yet. Status per requirement and the remaining plan:
 
 - User data schema v2 with an automatic migration from v1 and a backup taken first.
 - New design tokens (graphite surfaces, one accent, Emmy amber) replace the v1 OLED theme.
+
+### Fixed
+
+- Archived applications appear in the archive, and changing language updates salary formatting.
+- Weekly market charts use publication dates, including on an offline snapshot.
+- Source counts are grouped in one database pass. Batch changes use one transaction.
+- Studio tries alternative configured providers before retrying the same service.
+- Restoring a backup refreshes workspace data and respects the saved onboarding state.
 
 ## [1.1.0] - 2026-11-26
 

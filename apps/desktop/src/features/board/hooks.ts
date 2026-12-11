@@ -7,7 +7,7 @@ import { workspaceApi, workspaceKeys } from "@/lib/workspace";
 import type { Application, ApplicationPatch, Stage } from "@/lib/workspace";
 
 export function useApplications() {
-  return useQuery({ queryKey: workspaceKeys.applications, queryFn: () => workspaceApi.listApplications() });
+  return useQuery({ queryKey: workspaceKeys.applications, queryFn: () => workspaceApi.listApplications(true) });
 }
 
 export function useApplicationForJob(jobId: JobId | null) {
@@ -20,7 +20,7 @@ export function useApplicationForJob(jobId: JobId | null) {
 
 function invalidateWorkspace(queryClient: ReturnType<typeof useQueryClient>): void {
   void queryClient.invalidateQueries({ queryKey: ["workspace"] });
-  void queryClient.invalidateQueries({ queryKey: ["user", "shortlist"] });
+  void queryClient.invalidateQueries({ queryKey: ["career", "compare"] });
   void queryClient.invalidateQueries({ queryKey: ["career", "recommendations"] });
 }
 

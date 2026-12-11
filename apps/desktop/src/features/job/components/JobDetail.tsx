@@ -9,9 +9,14 @@ import { Button } from "@/components/ui/button";
 import { CompanyAvatar } from "@/components/ui/company-avatar";
 import { EmptyState } from "@/components/ui/controls";
 import { TrackButton } from "@/features/board/TrackButton";
-import { freshnessDot } from "@/features/feed/components/Feed";
+import { freshnessDot } from "@/features/feed/freshness";
 import { formatSalaryRange, normalizeJobTitle, normalizeSkillLabel } from "@/features/feed/jobPresentation";
-import { employmentTypeLabels, formatSourceLabel, remoteModeLabels, seniorityLabels } from "@/features/feed/searchLabels";
+import {
+  employmentTypeLabels,
+  formatSourceLabel,
+  remoteModeLabels,
+  seniorityLabels,
+} from "@/features/feed/searchLabels";
 import { JobDescription } from "@/features/job/components/JobDescription";
 import { useJobDetail } from "@/features/job/hooks/useJobDetail";
 import { MatchSection } from "@/features/match/MatchSection";
@@ -209,7 +214,10 @@ export function JobDetail({ jobId, onClose, active }: { jobId: JobId | null; onC
                 <dd>
                   {salary ?? t("salaryNotSpecified")}
                   {job.salaryUsdYear && job.salaryCurrency !== "USD" ? (
-                    <span className="faint"> · ≈ {formatUsdYear(job.salaryUsdYear)} {t("perYearUsd")}</span>
+                    <span className="faint">
+                      {" "}
+                      · ≈ {formatUsdYear(job.salaryUsdYear)} {t("perYearUsd")}
+                    </span>
                   ) : null}
                 </dd>
                 <dt>{t("workMode")}</dt>
@@ -244,7 +252,11 @@ export function JobDetail({ jobId, onClose, active }: { jobId: JobId | null; onC
             </section>
             <section className="detail-section" aria-label={t("description")}>
               <h3>{t("description")}</h3>
-              {job.description.trim() ? <JobDescription description={job.description} /> : <p className="faint m-0">{t("noDescription")}</p>}
+              {job.description.trim() ? (
+                <JobDescription description={job.description} />
+              ) : (
+                <p className="faint m-0">{t("noDescription")}</p>
+              )}
             </section>
           </>
         )}

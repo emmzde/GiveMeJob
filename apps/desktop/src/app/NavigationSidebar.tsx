@@ -57,8 +57,15 @@ function NavItem({
 }
 
 export function NavigationSidebar() {
-  const applications = useQuery({ queryKey: workspaceKeys.applications, queryFn: () => workspaceApi.listApplications() });
-  const unread = useQuery({ queryKey: workspaceKeys.unread, queryFn: workspaceApi.unreadAlertCount, staleTime: 30_000 });
+  const applications = useQuery({
+    queryKey: workspaceKeys.applications,
+    queryFn: () => workspaceApi.listApplications(true),
+  });
+  const unread = useQuery({
+    queryKey: workspaceKeys.unread,
+    queryFn: workspaceApi.unreadAlertCount,
+    staleTime: 30_000,
+  });
   const savedSearches = useQuery({ queryKey: workspaceKeys.savedSearches, queryFn: workspaceApi.listSavedSearches });
   const runSearch = useAppUiStore((state) => state.runSearch);
   const pendingSearchId = useAppUiStore((state) => state.pendingSearch?.savedSearchId ?? null);
@@ -85,8 +92,18 @@ export function NavigationSidebar() {
           screen="board"
           shortcut="Control+4"
         />
-        <NavItem icon={<CalendarDays aria-hidden="true" />} label={t("navCalendar")} screen="calendar" shortcut="Control+5" />
-        <NavItem icon={<BarChart3 aria-hidden="true" />} label={t("navInsights")} screen="insights" shortcut="Control+6" />
+        <NavItem
+          icon={<CalendarDays aria-hidden="true" />}
+          label={t("navCalendar")}
+          screen="calendar"
+          shortcut="Control+5"
+        />
+        <NavItem
+          icon={<BarChart3 aria-hidden="true" />}
+          label={t("navInsights")}
+          screen="insights"
+          shortcut="Control+6"
+        />
       </div>
       <div className="nav-group">
         <NavItem icon={<FileUser aria-hidden="true" />} label={t("navProfile")} screen="profile" shortcut="Control+7" />
@@ -128,6 +145,7 @@ export function NavigationSidebar() {
                     employmentTypes: saved.query.employmentTypes,
                     salaryMinUsdYear: saved.query.salaryMinUsdYear,
                     salaryKnownOnly: saved.query.salaryKnownOnly,
+                    companies: saved.query.companies ?? [],
                     sources: saved.query.sources,
                     sort: saved.query.sort,
                     freshness: saved.query.freshness ?? "open",
@@ -149,7 +167,12 @@ export function NavigationSidebar() {
         )}
       </div>
       <div className="mt-auto nav-group">
-        <NavItem icon={<Settings aria-hidden="true" />} label={t("navSettings")} screen="settings" shortcut="Control+," />
+        <NavItem
+          icon={<Settings aria-hidden="true" />}
+          label={t("navSettings")}
+          screen="settings"
+          shortcut="Control+,"
+        />
       </div>
     </nav>
   );

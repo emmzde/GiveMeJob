@@ -10,7 +10,8 @@ use zeroize::Zeroizing;
 
 use super::{
     contracts::{
-        EmmyModelOutput, EmmyProvider, LlmError, MAX_CHAT_TEXT_LENGTH, MAX_CONTEXT_MESSAGES,
+        EmmyModelOutput, EmmyProvider, EmmyState, LlmError, MAX_CHAT_TEXT_LENGTH,
+        MAX_CONTEXT_MESSAGES,
     },
     credentials::{CredentialManager, CredentialSource},
     providers::{HttpProviderTransport, ModelMessage, ProviderRequest, ProviderTransport},
@@ -815,6 +816,14 @@ fn normalize_generated_scripts(output: &mut EmmyModelOutput) -> Result<(), LlmEr
     let EmmyModelOutput::Response(response) = output else {
         return Ok(());
     };
+    // Models often pick "listening" for a clarifying question. Transient
+    // mascot states are UI-only, so settle them instead of dropping the reply.
+    if matches!(
+        response.mascot_state,
+        EmmyState::Listening | EmmyState::Thinking | EmmyState::Searching
+    ) {
+        response.mascot_state = EmmyState::Idle;
+    }
     response
         .quick_replies
         .retain(|reply| !contains_cjk_or_hangul(reply));
@@ -1521,6 +1530,28 @@ mod tests {
             .await
             .expect("valid fallback should answer");
         assert_eq!(output.provider, EmmyProvider::Openrouter);
+    }
+
+    #[test]
+    fn transient_mascot_state_is_settled_instead_of_rejecting_the_reply() {
+        let raw = json!({
+            "type": "response",
+            "payload": {
+                "message": "Какая роль и формат работы вам нужны?",
+                "jobCards": [],
+                "quickReplies": ["Удалёнка, мидл, разработка"],
+                "mascotState": "listening",
+                "conversationMemory": "Пользователь просит подобрать работу."
+            }
+        })
+        .to_string();
+        let mut output = decode_model_output(&raw, None).unwrap();
+        normalize_generated_scripts(&mut output).unwrap();
+        output.validate().unwrap();
+        let EmmyModelOutput::Response(response) = output else {
+            panic!("expected a response");
+        };
+        assert_eq!(response.mascot_state, EmmyState::Idle);
     }
 
     #[test]

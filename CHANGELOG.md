@@ -8,6 +8,9 @@ Notable changes to GiveMeJob. Versions follow [SemVer](https://semver.org/).
 
 - Emmy reported a wrong model id on a custom endpoint as a connection error.
   HTTP 404 from a provider now asks you to check the model and key in settings.
+- Emmy dropped valid replies when a model set the mascot to a transient state
+  such as `listening` while asking a clarifying question. The state is now
+  settled to `idle` and the reply is shown.
 
 ## [2.0.0] - 2026-12-12
 

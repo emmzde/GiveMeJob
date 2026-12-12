@@ -1,0 +1,104 @@
+/* A moving track belongs to the selection, never to its text or focus ring.
+   Native selected styles remain the fallback for reduced motion and forced colors. */
+.selection-marker { display: none; }
+.board-screen .board-flight { position: absolute; z-index: 4; pointer-events: none; }
+.board-screen .board-flight .board-card {
+  background: var(--surface); border-color: var(--accent-line); box-shadow: 0 10px 24px #0002;
+  transition: none; transform: none;
+}
+.insights-screen .report-content { min-width: 0; display: grid; gap: inherit; grid-template-columns: minmax(0,1fr); }
+
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .selection-rail { isolation: isolate; }
+  .selection-rail > button { position: relative; transition: color 160ms var(--ease-out); }
+  .selection-rail .selection-marker {
+    display: block; position: absolute; z-index: -1; pointer-events: none;
+    transform-origin: left center; visibility: hidden;
+  }
+  .selection-rail > :is([aria-selected=true], [aria-pressed=true]) > .selection-marker { visibility: visible; }
+
+  .tabs.selection-rail .tab[aria-selected=true]::after { content: none; }
+  .tabs.selection-rail .selection-marker {
+    inset: auto 8px 0; height: 2.5px; border-radius: 3px; background: var(--chart-1);
+  }
+
+  html .selection-rail.segmented > button[aria-pressed=true],
+  html[data-theme=dark] .selection-rail.segmented > button[aria-pressed=true],
+  html .trend-actions .segmented > button[aria-pressed=true],
+  html[data-theme=dark] .trend-actions .segmented > button[aria-pressed=true] {
+    background: transparent; box-shadow: none;
+  }
+  .segmented.selection-rail .selection-marker,
+  .trend-actions .segmented::before {
+    inset: 0; border-radius: var(--r-1); background: var(--surface);
+    box-shadow: 0 0 0 1px var(--line), 0 1px 3px #0000000f;
+  }
+  html[data-theme=dark] .segmented.selection-rail .selection-marker,
+  html[data-theme=dark] .trend-actions .segmented::before {
+    background: var(--surface-3);
+  }
+
+  /* The two compact chart controls have identical widths and need no measurement. */
+  .trend-actions .segmented { position: relative; isolation: isolate; }
+  .trend-actions .segmented::before {
+    content: ""; position: absolute; z-index: -1; pointer-events: none;
+    inset: 2px auto 2px 2px; width: calc((100% - 6px) / 2);
+    transition: transform 280ms cubic-bezier(.2,.85,.25,1);
+  }
+  .trend-actions .segmented:has(> button:last-child[aria-pressed=true])::before {
+    transform: translateX(calc(100% + 2px));
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  /* The control responds while held, then settles independently of network latency. */
+  .settings-main .switch:not(:disabled)::after {
+    transition: transform 300ms cubic-bezier(.2,.88,.25,1.15);
+  }
+  .settings-main .switch:not(:disabled):active::after {
+    transition-duration: 85ms; transform: translateX(3px) scaleX(1.25) scaleY(.96);
+  }
+  .settings-main .switch[aria-checked=true]:not(:disabled):active::after { transform: translateX(13px) scaleX(1.25) scaleY(.96); }
+  .theme-choices .theme-sample, .board-screen .board-card, .inbox-list .nav-item,
+  .calendar-cell .day-filter, .calendar-event, .resume-files .dropzone, .document-link {
+    transition-property: scale, background-color, color, border-color, box-shadow;
+    transition-duration: 300ms, 150ms, 150ms, 150ms, 180ms;
+    transition-timing-function: var(--ease-spring), var(--ease-out), ease, ease, ease;
+  }
+  .theme-choices button:active .theme-sample, .board-screen .board-card:active,
+  .inbox-list .nav-item:active, .calendar-cell .day-filter:active, .calendar-event:active,
+  .resume-files .dropzone:active, .document-link:active {
+    scale: .974; transition-duration: 85ms;
+  }
+  .theme-choices button[aria-pressed=true] .theme-caption svg,
+  .market-count, .calendar-cell[data-selected=true] .day { animation: selection-settle 300ms var(--ease-spring); }
+
+  .studio-main[data-handoff=true] > div, .studio-main .prose, .settings-main[data-handoff=true] > div,
+  .board-screen[data-handoff=true] > :is(.board, .screen-body, .empty),
+  .inbox-screen [data-handoff=true] > .inbox-summary, .inbox-screen [data-handoff=true] > .feed,
+  .resume-review .review-results[data-handoff=true], .calendar-agenda .agenda[data-handoff=true],
+  .insights-screen #market-criteria:not([hidden]) > div {
+    animation: panel-arrive 300ms var(--ease-enter);
+  }
+  .calendar-grid[data-step=next] { animation: calendar-next 330ms var(--ease-enter); }
+  .calendar-grid[data-step=previous] { animation: calendar-previous 330ms var(--ease-enter); }
+  .board-screen .drop-line { animation: drop-resolve 160ms var(--ease-out); }
+  .board-screen .board-entry:not(.board-flight) .board-card:focus-visible { outline-offset: 1px; }
+  .board-screen .board-card[data-dragging=true] { scale: .968; transition-duration: 110ms; }
+}
+
+@keyframes panel-arrive {
+  from { opacity: .38; transform: translateY(11px); }
+}
+@keyframes selection-settle {
+  from { opacity: .45; transform: scale(.74); }
+}
+@keyframes calendar-next {
+  from { opacity: .36; transform: translateX(24px); }
+}
+@keyframes calendar-previous {
+  from { opacity: .36; transform: translateX(-24px); }
+}
+@keyframes drop-resolve {
+  from { opacity: .25; transform: scaleX(.76); }
+}

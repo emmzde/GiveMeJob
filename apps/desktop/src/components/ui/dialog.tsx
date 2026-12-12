@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 import { Button } from "@/components/ui/button";
+import { useMotionPresence } from "@/components/ui/useMotionPresence";
 import { t } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
@@ -22,7 +23,9 @@ interface DialogProps {
 
 /** Modal dialog: traps Tab, closes on Escape or backdrop, restores focus. */
 export function Dialog({ open, title, onClose, children, footer, wide = false, className, description }: DialogProps) {
+  const present = useMotionPresence(open ? "dialog" : null);
   const titleId = useId();
+  const descriptionId = useId();
   const panelRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
   useEffect(() => {
@@ -64,12 +67,19 @@ export function Dialog({ open, title, onClose, children, footer, wide = false, c
     };
   }, [open]);
 
-  if (!open) return null;
+  if (!present) return null;
   return createPortal(
-    <div className="dialog-backdrop" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
+    <div
+      className="dialog-backdrop"
+      data-exiting={!open}
+      aria-hidden={!open || undefined}
+      inert={!open}
+      onMouseDown={(event) => event.target === event.currentTarget && onClose()}
+    >
       <div
         aria-labelledby={titleId}
-        aria-modal="true"
+        aria-describedby={description ? descriptionId : undefined}
+        aria-modal={open || undefined}
         className={cn("dialog", wide && "dialog-wide", className)}
         ref={panelRef}
         role="dialog"
@@ -82,7 +92,7 @@ export function Dialog({ open, title, onClose, children, footer, wide = false, c
             <X aria-hidden="true" />
           </Button>
         </div>
-        {description ? <p className="px-4 pb-2 text-[12.5px] text-[var(--text-secondary)]">{description}</p> : null}
+        {description ? <p className="dialog-description" id={descriptionId}>{description}</p> : null}
         <div className="dialog-body">{children}</div>
         {footer ? <div className="dialog-foot">{footer}</div> : null}
       </div>

@@ -20,7 +20,9 @@ use crate::{
 pub(crate) const HIMALAYAS_API: &str = "https://himalayas.app/jobs/api";
 pub(crate) const ARBEITNOW_API: &str = "https://www.arbeitnow.com/api/job-board-api";
 pub(crate) const REMOTEOK_API: &str = "https://remoteok.com/api";
-pub(crate) const JOBICY_API: &str = "https://jobicy.com/api/v2/remote-jobs?count=100";
+pub(crate) const JOBICY_API: &str = "https://jobicy.com/api/jobs?count=100";
+pub(crate) const JOBTECH_API: &str = "https://jobsearch.api.jobtechdev.se/search";
+pub(crate) const REMOTIVE_API: &str = "https://remotive.com/api/remote-jobs";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SourceKind {
@@ -31,6 +33,9 @@ pub(crate) enum SourceKind {
     Arbeitnow,
     RemoteOk,
     Jobicy,
+    JobTech,
+    Remotive,
+    Trudvsem,
 }
 
 impl SourceKind {
@@ -43,6 +48,9 @@ impl SourceKind {
             "arbeitnow" => Self::Arbeitnow,
             "remoteok" => Self::RemoteOk,
             "jobicy" => Self::Jobicy,
+            "jobtech" => Self::JobTech,
+            "remotive" => Self::Remotive,
+            "trudvsem" => Self::Trudvsem,
             _ => return None,
         })
     }
@@ -56,11 +64,33 @@ impl SourceKind {
             Self::Arbeitnow => "arbeitnow",
             Self::RemoteOk => "remoteok",
             Self::Jobicy => "jobicy",
+            Self::JobTech => "jobtech",
+            Self::Remotive => "remotive",
+            Self::Trudvsem => "trudvsem",
         }
     }
 
     pub(crate) fn is_board(self) -> bool {
         matches!(self, Self::Greenhouse | Self::Lever | Self::Ashby)
+    }
+
+    pub(crate) fn cooldown(self) -> i64 {
+        match self {
+            Self::Remotive | Self::Trudvsem => 6 * 3600,
+            Self::Himalayas => 2 * 3600,
+            Self::Jobicy | Self::RemoteOk | Self::Arbeitnow => 3600,
+            // JobSearch documents pagination and HTTP 429, not an hourly
+            // polling requirement. At most 20 paced pages per manual pass.
+            Self::JobTech | Self::Greenhouse | Self::Lever | Self::Ashby => 15 * 60,
+        }
+    }
+
+    pub(crate) fn coverage(self) -> &'static str {
+        match self {
+            Self::Greenhouse | Self::Lever | Self::Ashby => "board",
+            Self::Himalayas | Self::JobTech | Self::Trudvsem => "sample",
+            _ => "window",
+        }
     }
 }
 
@@ -185,6 +215,15 @@ pub(crate) fn parse_himalayas(page: &Value) -> (Vec<IncomingJob>, Option<String>
                 .iter()
                 .filter_map(|item| {
                     let guid = text(item, "guid")?;
+                    let original = reqwest::Url::parse(&guid).ok()?;
+                    if original.scheme() != "https"
+                        || original.host_str() != Some("himalayas.app")
+                        || !original.username().is_empty()
+                        || original.password().is_some()
+                        || original.port().is_some()
+                    {
+                        return None;
+                    }
                     let title = text(item, "title")?;
                     let company = text(item, "companyName")?;
                     let restrictions = strings(item, "locationRestrictions");
@@ -214,7 +253,9 @@ pub(crate) fn parse_himalayas(page: &Value) -> (Vec<IncomingJob>, Option<String>
                             text(item, "salaryPeriod").and_then(|value| salary_period(&value)),
                         ),
                         description: html_to_text(&text(item, "description").unwrap_or_default()),
-                        posted_at: integer(item, "pubDate").and_then(unix_any_to_rfc3339),
+                        // Himalayas defines pubDate as the last update, not
+                        // the publication date. It must not qualify as a new post.
+                        posted_at: None,
                         expires_at: integer(item, "expiryDate").and_then(unix_any_to_rfc3339),
                         apply_url: text(item, "applicationLink"),
                         source_url: guid,
@@ -234,39 +275,11 @@ pub(crate) fn parse_himalayas(page: &Value) -> (Vec<IncomingJob>, Option<String>
     (jobs, next)
 }
 
-pub(crate) struct GreenhouseStub {
-    pub(crate) id: String,
-}
-
 pub(crate) fn greenhouse_list_url(board: &str, content: bool) -> String {
     format!(
         "https://boards-api.greenhouse.io/v1/boards/{board}/jobs{}",
         if content { "?content=true" } else { "" }
     )
-}
-
-pub(crate) fn greenhouse_job_url(board: &str, id: &str) -> String {
-    format!("https://boards-api.greenhouse.io/v1/boards/{board}/jobs/{id}")
-}
-
-pub(crate) fn parse_greenhouse_stubs(listing: &Value) -> Vec<GreenhouseStub> {
-    listing
-        .get("jobs")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    // A listing entry without a title or public URL cannot become a vacancy.
-                    text(item, "title")?;
-                    text(item, "absolute_url")?;
-                    Some(GreenhouseStub {
-                        id: text(item, "id")?,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 fn greenhouse_remote(item: &Value, location: &str) -> Option<RemoteMode> {
@@ -310,9 +323,7 @@ pub(crate) fn parse_greenhouse_job(
         employment_type: None,
         salary: None,
         description: html_to_text(&text(item, "content").unwrap_or_default()),
-        posted_at: text(item, "first_published")
-            .or_else(|| text(item, "updated_at"))
-            .and_then(|value| normalize_iso(&value)),
+        posted_at: text(item, "first_published").and_then(|value| normalize_iso(&value)),
         expires_at: text(item, "application_deadline").and_then(|value| normalize_iso(&value)),
         apply_url: Some(url.clone()),
         source_url: url,
@@ -421,7 +432,7 @@ pub(crate) fn parse_ashby(board: &str, company_label: &str, listing: &Value) -> 
                 .filter(|item| {
                     item.get("isListed")
                         .and_then(Value::as_bool)
-                        .unwrap_or(true)
+                        .unwrap_or(false)
                 })
                 .filter_map(|item| {
                     let id = text(item, "id")?;
@@ -496,7 +507,7 @@ pub(crate) fn parse_ashby(board: &str, company_label: &str, listing: &Value) -> 
         .unwrap_or_default()
 }
 
-/// Arbeitnow: German job board API, 100 % page coverage makes the listing complete.
+/// Arbeitnow: German job board feed. `links.next` controls pagination only.
 pub(crate) fn parse_arbeitnow(page: &Value) -> (Vec<IncomingJob>, bool) {
     let has_next = page
         .get("links")
@@ -561,6 +572,146 @@ pub(crate) fn arbeitnow_page_url(page: u32) -> String {
     format!("{ARBEITNOW_API}?page={page}")
 }
 
+/// JobSearch currently returns Swedish wall-clock times without an offset.
+/// An explicit offset always wins. The local fallback uses EU summer time
+/// (Directive 2000/84/EC) and never the user's machine timezone.
+fn jobtech_time(value: &str) -> Option<String> {
+    use crate::timeutil::{parse_iso8601, unix_to_rfc3339, DAY_SECONDS};
+    let local = parse_iso8601(value)?;
+    if value.len() <= 10 || value.get(10..)?.contains(['+', '-', 'Z', 'z']) {
+        return Some(unix_to_rfc3339(local));
+    }
+    let year = value.get(..4)?;
+    let last_sunday = |month: &str| {
+        let end = parse_iso8601(&format!("{year}-{month}-31"))?;
+        // 1970-01-01 fell on Thursday; Sunday is zero.
+        let weekday = (end / DAY_SECONDS + 4).rem_euclid(7);
+        Some(end - weekday * DAY_SECONDS)
+    };
+    let march = last_sunday("03")?;
+    let october = last_sunday("10")?;
+    if (march + 7200..march + 10800).contains(&local) {
+        // No such local time during the spring jump.
+        return None;
+    }
+    // Choose the later (standard-time) occurrence for an ambiguous
+    // October deadline rather than removing an open vacancy an hour early.
+    let summer = (march + 10800..october + 7200).contains(&local);
+    Some(unix_to_rfc3339(local - if summer { 7200 } else { 3600 }))
+}
+
+/// Platsbanken JobSearch (CC0). Map only public vacancy and location data;
+/// never copy the API's separate contacts, phone, email or street fields.
+pub(crate) fn parse_jobtech(item: &Value) -> Option<IncomingJob> {
+    if item.get("removed").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let id = text(item, "id")?;
+    if !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let title = text(item, "headline")?;
+    let company =
+        text(&item["employer"], "name").or_else(|| text(&item["employer"], "workplace"))?;
+    let location = &item["workplace_address"];
+    let city = text(location, "city").or_else(|| text(location, "municipality"));
+    let country_name = text(location, "country");
+    let country = text(location, "country_code")
+        .filter(|code| code.len() == 2 && code.bytes().all(|c| c.is_ascii_alphabetic()))
+        .map(|code| code.to_ascii_uppercase())
+        .or_else(|| {
+            country_name.as_deref().and_then(|name| match name {
+                "Sverige" => Some("SE".to_owned()),
+                _ => country_from_name(name).map(str::to_owned),
+            })
+        });
+    let location_text = [
+        city.clone().or_else(|| text(location, "region")),
+        country_name,
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(", ");
+    let posted_at = text(item, "publication_date").and_then(|value| jobtech_time(&value));
+    let expires_at = ["last_publication_date", "application_deadline"]
+        .into_iter()
+        .filter_map(|key| text(item, key).and_then(|value| jobtech_time(&value)))
+        .min();
+    let hours = text(&item["working_hours_type"], "label")
+        .unwrap_or_default()
+        .to_lowercase();
+    let employment_type = if hours.contains("heltid") {
+        Some(crate::search::dto::EmploymentType::FullTime)
+    } else if hours.contains("deltid") {
+        Some(crate::search::dto::EmploymentType::PartTime)
+    } else {
+        text(&item["employment_type"], "label").and_then(|value| parse_employment_type(&value))
+    };
+    let source_url = format!("https://arbetsformedlingen.se/platsbanken/annonser/{id}");
+    Some(IncomingJob {
+        source: "jobtech",
+        source_job_id: id,
+        seniority: infer_seniority(&title),
+        title,
+        company,
+        city,
+        country,
+        location_text,
+        employment_type,
+        remote_mode: text(&item["workplace_model"], "label")
+            .and_then(|value| parse_remote_mode(&value)),
+        description: text(&item["description"], "text").unwrap_or_default(),
+        salary: None,
+        posted_at,
+        expires_at,
+        apply_url: Some(source_url.clone()),
+        source_url,
+        attribution: "Arbetsförmedlingen · Platsbanken (CC0)".to_owned(),
+        tags: text(&item["occupation"], "label").into_iter().collect(),
+    })
+}
+
+/// Remotive retains the original linking path. The salary field is free text
+/// and is intentionally not converted to a numeric salary or guessed currency.
+pub(crate) fn parse_remotive(item: &Value) -> Option<IncomingJob> {
+    let title = text(item, "title")?;
+    let url = text(item, "url")?;
+    let parsed = reqwest::Url::parse(&url).ok()?;
+    if parsed.scheme() != "https"
+        || !matches!(parsed.host_str(), Some("remotive.com" | "www.remotive.com"))
+    {
+        return None;
+    }
+    let location = text(item, "candidate_required_location").unwrap_or_default();
+    let mut description = html_to_text(&text(item, "description").unwrap_or_default());
+    if let Some(salary) = text(item, "salary") {
+        description = format!("{salary}\n\n{description}");
+    }
+    let mut tags = strings(item, "tags");
+    tags.extend(text(item, "category"));
+    Some(IncomingJob {
+        source: "remotive",
+        source_job_id: text(item, "id")?,
+        seniority: infer_seniority(&title),
+        title,
+        company: text(item, "company_name")?,
+        employment_type: text(item, "job_type").and_then(|value| parse_employment_type(&value)),
+        salary: None,
+        description,
+        posted_at: text(item, "publication_date").and_then(|value| normalize_iso(&value)),
+        expires_at: None,
+        apply_url: Some(url.clone()),
+        source_url: url,
+        attribution: "Remotive".to_owned(),
+        remote_mode: Some(RemoteMode::Remote),
+        country: parse_location(&location).country,
+        city: None,
+        location_text: location,
+        tags,
+    })
+}
+
 /// Remote OK: the first array element is the legal notice.
 pub(crate) fn parse_remoteok(listing: &Value) -> Vec<IncomingJob> {
     listing
@@ -575,6 +726,13 @@ pub(crate) fn parse_remoteok(listing: &Value) -> Vec<IncomingJob> {
                     let location = text(item, "location").unwrap_or_else(|| "Worldwide".to_owned());
                     let parsed = parse_location(&location);
                     let url = text(item, "url")?;
+                    let link = reqwest::Url::parse(&url).ok()?;
+                    if link.scheme() != "https"
+                        || !matches!(link.host_str(), Some("remoteok.com" | "www.remoteok.com"))
+                        || !link.path().starts_with("/remote-jobs/")
+                    {
+                        return None;
+                    }
                     Some(IncomingJob {
                         source: "remoteok",
                         source_job_id: id,
@@ -589,7 +747,7 @@ pub(crate) fn parse_remoteok(listing: &Value) -> Vec<IncomingJob> {
                         description: html_to_text(&text(item, "description").unwrap_or_default()),
                         posted_at: text(item, "date").and_then(|value| normalize_iso(&value)),
                         expires_at: None,
-                        apply_url: text(item, "apply_url"),
+                        apply_url: Some(url.clone()),
                         source_url: url,
                         attribution: "Remote OK".to_owned(),
                         remote_mode: Some(RemoteMode::Remote),
@@ -679,7 +837,10 @@ pub(crate) fn detect_board(input: &str) -> Option<(SourceKind, String)> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
     };
-    let (kind, token) = if host.ends_with("greenhouse.io") {
+    let (kind, token) = if matches!(
+        host.as_str(),
+        "job-boards.greenhouse.io" | "boards.greenhouse.io" | "boards-api.greenhouse.io"
+    ) {
         if let Some(value) = url
             .query_pairs()
             .find(|(key, _)| key == "for")
@@ -694,14 +855,14 @@ pub(crate) fn detect_board(input: &str) -> Option<(SourceKind, String)> {
             };
             (SourceKind::Greenhouse, (*token?).to_owned())
         }
-    } else if host.ends_with("lever.co") {
+    } else if matches!(host.as_str(), "jobs.lever.co" | "api.lever.co") {
         let token = if host.starts_with("api.") {
             segments.get(2)
         } else {
             segments.first()
         };
         (SourceKind::Lever, (*token?).to_owned())
-    } else if host.ends_with("ashbyhq.com") {
+    } else if matches!(host.as_str(), "jobs.ashbyhq.com" | "api.ashbyhq.com") {
         let token = if host.starts_with("api.") {
             segments.get(2)
         } else {
@@ -719,10 +880,36 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        detect_board, parse_arbeitnow, parse_ashby, parse_greenhouse_job, parse_greenhouse_stubs,
-        parse_himalayas, parse_jobicy, parse_lever, parse_remoteok, SourceKind,
+        detect_board, parse_arbeitnow, parse_ashby, parse_greenhouse_job, parse_himalayas,
+        parse_jobicy, parse_lever, parse_remoteok, SourceKind,
     };
     use crate::search::dto::{EmploymentType, RemoteMode, Seniority};
+
+    #[test]
+    fn jobtech_local_time_uses_standard_and_summer_offsets_but_keeps_explicit_zones() {
+        let at = |text: &str| super::jobtech_time(text);
+        assert_eq!(
+            at("2026-12-12T16:10:17").as_deref(),
+            Some("2026-12-12T15:10:17Z")
+        );
+        assert_eq!(
+            at("2026-06-12T16:10:17").as_deref(),
+            Some("2026-06-12T14:10:17Z")
+        );
+        assert_eq!(
+            at("2026-06-12T16:10:17Z").as_deref(),
+            Some("2026-06-12T16:10:17Z")
+        );
+        assert_eq!(
+            at("2026-06-12T16:10:17-03:00").as_deref(),
+            Some("2026-06-12T19:10:17Z")
+        );
+        assert_eq!(at("2026-03-29T02:30:00"), None);
+        assert_eq!(
+            at("2026-10-25T02:30:00").as_deref(),
+            Some("2026-10-25T01:30:00Z")
+        );
+    }
 
     #[test]
     fn himalayas_page_maps_salary_location_and_expiry() {
@@ -741,6 +928,10 @@ mod tests {
         let (jobs, next) = parse_himalayas(&page);
         assert_eq!(next.as_deref(), Some("abc"));
         let job = &jobs[0];
+        assert!(
+            job.posted_at.is_none(),
+            "pubDate is an update, not a publication"
+        );
         assert_eq!(
             job.source_job_id,
             "https://himalayas.app/companies/birdeye/jobs/senior-rust-engineer"
@@ -760,10 +951,22 @@ mod tests {
     }
 
     #[test]
-    fn greenhouse_stub_and_content_parse() {
-        let listing = json!({"jobs": [{"id": 5456619008_i64, "title": "Accountant", "absolute_url": "https://job-boards.greenhouse.io/anthropic/jobs/5456619008", "location": {"name": "San Francisco, CA"}, "company_name": "Anthropic", "first_published": "2026-10-19T11:17:24-04:00"}]});
-        let stubs = parse_greenhouse_stubs(&listing);
-        assert_eq!(stubs[0].id, "5456619008");
+    fn greenhouse_update_is_not_a_publication() {
+        let mut row = json!({"id": 2001, "title": "Backend Engineer",
+            "absolute_url":"https://job-boards.greenhouse.io/example/jobs/2001",
+            "updated_at": "2026-12-11T14:15:00Z"});
+        let parse = |item: &serde_json::Value| {
+            parse_greenhouse_job("example", "Example", item)
+                .unwrap()
+                .posted_at
+        };
+        assert_eq!(parse(&row), None);
+        row["first_published"] = json!("2026-05-12T10:00:00Z");
+        assert_eq!(parse(&row).as_deref(), Some("2026-05-12T10:00:00Z"));
+    }
+
+    #[test]
+    fn greenhouse_content_parses_large_listing_ids() {
         let job = parse_greenhouse_job("Anthropic", "Anthropic", &json!({
             "id": 5456619008_i64, "title": "Accountant", "absolute_url": "https://job-boards.greenhouse.io/anthropic/jobs/5456619008",
             "location": {"name": "San Francisco, CA"}, "company_name": "Anthropic",

@@ -21,12 +21,8 @@ describe("job presentation formatting", () => {
         salaryPeriod: "year",
       }),
     ).toBe("60 000–65 000 USD/год");
-    expect(
-      formatSalaryRange({ salaryMin: 75_000, salaryMax: null, salaryCurrency: "USD" }),
-    ).toBe("от 75 000 USD");
-    expect(
-      formatSalaryRange({ salaryMin: null, salaryMax: 90_000, salaryCurrency: "eur" }),
-    ).toBe("до 90 000 EUR");
+    expect(formatSalaryRange({ salaryMin: 75_000, salaryMax: null, salaryCurrency: "USD" })).toBe("от 75 000 USD");
+    expect(formatSalaryRange({ salaryMin: null, salaryMax: 90_000, salaryCurrency: "eur" })).toBe("до 90 000 EUR");
     expect(
       formatSalaryRange({
         salaryMin: 50,
@@ -59,12 +55,10 @@ describe("job presentation formatting", () => {
   });
 
   it("normalizes source title separators and lowercase skill labels for display", () => {
-    expect(normalizeJobTitle(" Insurance Services Rep //Remote /Joplin ")).toBe(
-      "Insurance Services Rep",
-    );
-    expect(normalizeJobTitle("Insurance Services Rep / / Remote / Joplin")).toBe(
-      "Insurance Services Rep",
-    );
+    expect(normalizeJobTitle(" Insurance Services Rep //Remote /Joplin ")).toBe("Insurance Services Rep");
+    expect(normalizeJobTitle("Insurance Services Rep / / Remote / Joplin")).toBe("Insurance Services Rep");
+    expect(normalizeJobTitle("&#x28;Senior&#41; R&amp;D")).toBe("(Senior) R&D");
+    expect(normalizeJobTitle("&#x110000; &#55296;")).toBe("&#x110000; &#55296;");
     expect(normalizeSkillLabel("communication")).toBe("Communication");
     expect(normalizeSkillLabel("sql")).toBe("SQL");
     expect(normalizeSkillLabel("TypeScript")).toBe("TypeScript");

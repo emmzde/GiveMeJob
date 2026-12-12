@@ -1,0 +1,106 @@
+/* Use transform/opacity for travel; original dimensions, focus and keyboard
+   activation are immediate. Never replay these during list virtualization. */
+.nav-travel { display: none; }
+.dialog-backdrop[data-exiting=true], .emmy-dock[data-exiting=true] { pointer-events: none; }
+.emmy-dock[data-exiting=true] {
+  position: absolute;
+  inset: var(--titlebar-h) 8px 8px auto;
+  z-index: 25;
+}
+.emmy-dock[data-exiting=true][data-expanded=true] {
+  left: var(--sidebar-w);
+  width: auto;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .sidebar { position: relative; isolation: isolate; overflow: hidden; }
+  .sidebar .nav-travel {
+    position: absolute;
+    inset: 0 auto auto 0;
+    z-index: -1;
+    pointer-events: none;
+    transform-origin: top left;
+    background: var(--nav-active);
+    border-radius: var(--r-2);
+  }
+  .sidebar[data-travelling=true] .nav-travel { display: block; }
+  .sidebar[data-travelling=true] .nav-item[aria-current=page] {
+    background: transparent;
+    transition: color var(--dur-1);
+  }
+  .sidebar .nav-item[aria-current=page] > svg {
+    animation: gm-nav-icon 325ms cubic-bezier(.2,.8,.23,1);
+  }
+  .sidebar .nav-item:active { scale: .975; }
+  .sidebar .nav-item { transition: scale 160ms var(--ease-out), color 140ms, background-color 110ms; }
+  .sidebar .nav-label, .sidebar .nav-group-title, .saved-searches:not([hidden]) {
+    animation: gm-rail-label 270ms cubic-bezier(.22,.84,.23,1);
+  }
+  .shell-content > .screen:not([hidden]) {
+    transform-origin: 50% 12%;
+    animation: gm-screen-arrive 335ms cubic-bezier(.2,.85,.22,1);
+  }
+  .shell-content > .screen:not([hidden]) > .screen-header .screen-title {
+    animation: gm-title-arrive 300ms cubic-bezier(.16,.88,.25,1);
+  }
+  .dialog-backdrop { animation: gm-fade 215ms var(--ease-out); }
+  .dialog-backdrop > .dialog {
+    transform-origin: 50% 24%;
+    animation: gm-present 340ms cubic-bezier(.19,.9,.24,1);
+  }
+  .palette-backdrop > .palette { transform-origin: 50% 10%; }
+  .palette-backdrop[data-scoped=true] > .palette { animation: none; }
+  .palette-backdrop[data-scoped=true] [cmdk-list] { animation: gm-scope 215ms cubic-bezier(.18,.86,.32,1); }
+  .palette-scopes > button { transition: color 130ms, background-color 150ms, scale 180ms var(--ease-out); }
+  .palette-scopes > button:active { scale: .93; }
+  .palette [cmdk-item][data-selected=true] > svg { animation: gm-nav-icon 220ms var(--ease-out); }
+  .dialog-backdrop[data-exiting=true] { animation: gm-fade 165ms ease-in reverse both; }
+  .dialog-backdrop[data-exiting=true] > .dialog {
+    animation: gm-dismiss 165ms cubic-bezier(.32,0,.74,.59) both;
+  }
+
+  .popover, .emmy-history-popover { animation: gm-float-in 250ms cubic-bezier(.17,.92,.25,1); }
+  .emmy-dock[data-expanded=false] { animation: gm-dock 325ms cubic-bezier(.16,.88,.22,1); }
+  .emmy-dock[data-expanded=true] { animation: gm-expand 340ms cubic-bezier(.2,.88,.22,1); }
+  .emmy-dock[data-exiting=true] { animation: gm-dock-out 195ms cubic-bezier(.32,0,.74,.59) both; }
+  .emmy-dock[data-expanded=true][data-exiting=true] { animation: gm-dismiss 195ms ease-in both; }
+  .emmy-thread[data-welcome=true] .emmy-form { animation: gm-scope 330ms cubic-bezier(.2,.85,.22,1); }
+  .emmy-starter-row { animation: gm-prompt 300ms 45ms cubic-bezier(.2,.84,.22,1) backwards; }
+  .emmy-starter-row:nth-child(2) { animation-delay: 72ms; }
+  .emmy-starter-row:nth-child(3) { animation-delay: 99ms; }
+  .emmy-starter-row:nth-child(4) { animation-delay: 126ms; }
+  .emmy-question { animation: gm-message 270ms cubic-bezier(.17,.9,.24,1); transform-origin: 100% 100%; }
+  .emmy-response [data-streaming=true] { animation: gm-scope 170ms var(--ease-enter); }
+  .emmy-send-button:not(:disabled) svg { animation: gm-nav-icon 260ms var(--ease-out); }
+  .btn:not(:disabled), .titlebar-command {
+    transition: scale 180ms var(--ease-out), color 130ms, background-color 130ms, border-color 130ms, box-shadow 155ms;
+  }
+  .btn:not(:disabled):active, .titlebar-command:active { scale: .957; transition-duration: 78ms; }
+  .titlebar-command:focus-visible { scale: 1.015; }
+}
+
+@keyframes gm-nav-icon {
+  0% { transform: scale(.77); }
+  58% { transform: scale(1.14); }
+  100% { transform: scale(1); }
+}
+@keyframes gm-rail-label { from { transform: translate3d(-8px,0,0); opacity: .2; } }
+@keyframes gm-screen-arrive {
+  from { transform: translate3d(0,17px,0) scale(.994); opacity: .38; }
+  to { transform: none; opacity: 1; }
+}
+@keyframes gm-title-arrive { from { transform: translate3d(0,5px,0); opacity: .64; } }
+@keyframes gm-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes gm-present {
+  0% { transform: translate3d(0,16px,0) scale(.945); opacity: .1; }
+  68% { transform: translate3d(0,-1px,0) scale(1.004); opacity: 1; }
+  100% { transform: none; opacity: 1; }
+}
+@keyframes gm-dismiss { to { transform: translate3d(0,8px,0) scale(.972); opacity: 0; } }
+@keyframes gm-scope { from { transform: translate3d(0,10px,0); opacity: .3; } }
+@keyframes gm-prompt { from { translate: 0 12px; opacity: 0; } }
+@keyframes gm-float-in { from { transform: translate3d(0,-7px,0) scale(.98); opacity: .2; } }
+@keyframes gm-dock { from { transform: translate3d(45px,0,0); opacity: .22; } }
+@keyframes gm-dock-out { to { transform: translate3d(36px,0,0); opacity: 0; } }
+@keyframes gm-expand { from { transform: translate3d(16px,0,0) scale(.982); opacity: .45; } }
+@keyframes gm-message { from { transform: translate3d(0,9px,0) scale(.94); opacity: .28; } }

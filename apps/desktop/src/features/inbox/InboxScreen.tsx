@@ -6,11 +6,14 @@ import { useAppUiStore } from "@/app/store/appUiStore";
 import { toast } from "@/app/store/toastStore";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/controls";
+import { Dialog } from "@/components/ui/dialog";
+import { ResourceState } from "@/components/ui/resource";
 import { JobRow } from "@/features/feed/components/Feed";
 import { getActiveFilterChips } from "@/features/feed/activeFilterChips";
 import { createSearchDraft } from "@/features/feed/searchDraft";
 import type { SearchDraft } from "@/features/feed/searchDraft";
 import { JobDetail } from "@/features/job/components/JobDetail";
+import { jobText } from "@/features/sync/presentation";
 import { formatRelative } from "@/lib/format";
 import { t, tf } from "@/lib/i18n";
 import { workspaceApi, workspaceKeys } from "@/lib/workspace";
@@ -38,6 +41,8 @@ export function InboxScreen() {
   const queryClient = useQueryClient();
   const saved = useQuery({ queryKey: workspaceKeys.savedSearches, queryFn: workspaceApi.listSavedSearches });
   const [selected, setSelected] = useState<string | null>(null);
+  const [openedFrom, setOpenedFrom] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<SavedSearch | null>(null);
   const current = saved.data?.find((item) => item.id === selected) ?? saved.data?.[0] ?? null;
   const alerts = useQuery({
     queryKey: workspaceKeys.alerts(current?.id ?? "none"),
@@ -57,6 +62,7 @@ export function InboxScreen() {
       queryClient.setQueryData(workspaceKeys.unread, unread);
       invalidate();
     },
+    onError: () => toast(t("actionFailed"), { tone: "bad" }),
   });
   const check = useMutation({
     mutationFn: workspaceApi.checkSavedSearches,
@@ -70,31 +76,38 @@ export function InboxScreen() {
     mutationFn: (item: SavedSearch) =>
       workspaceApi.saveSavedSearch({ id: item.id, name: item.name, query: item.query, notify: !item.notify }),
     onSuccess: invalidate,
+    onError: () => toast(t("savedSearchFailed"), { tone: "bad" }),
   });
   const remove = useMutation({
     mutationFn: (id: string) => workspaceApi.deleteSavedSearch(id),
-    onSuccess: () => {
+    onSuccess: (_, deletedId) => {
+      if (useAppUiStore.getState().activeSearchId === deletedId) useAppUiStore.setState({ activeSearchId: null });
       setSelected(null);
+      setOpenedFrom(null);
+      setConfirmDelete(null);
       invalidate();
       toast(t("savedSearchDeleted"));
     },
+    onError: () => toast(t("actionFailed"), { tone: "bad" }),
   });
 
   const items = alerts.data ?? [];
-  const jobInList = items.some((job) => job.id === selectedJob);
+  // A job highlighted by Search must not open over the inbox on entry.
+  const jobInList = current?.id === openedFrom && items.some((job) => job.id === selectedJob);
 
   return (
-    <section aria-label={t("navInbox")} className="screen">
+    <section aria-label={t("navInbox")} className="screen inbox-screen">
       <header className="screen-header">
+        <Bell size={18} aria-hidden />
         <h1 className="screen-title">{t("navInbox")}</h1>
         <span className="screen-subtitle">{t("inboxSubtitle")}</span>
         <div className="screen-actions">
-          <Button disabled={check.isPending || !saved.data?.length} onClick={() => check.mutate()} size="sm">
+          <Button title={jobText("localCheck")} disabled={check.isPending || !saved.data?.some((item) => item.notify)} onClick={() => check.mutate()} size="sm">
             <RefreshCw aria-hidden="true" />
             {t("alertsCheckNow")}
           </Button>
           <Button
-            disabled={!saved.data?.some((item) => item.unread > 0)}
+            disabled={markRead.isPending || !saved.data?.some((item) => item.unread > 0)}
             onClick={() => markRead.mutate(undefined)}
             size="sm"
           >
@@ -106,6 +119,10 @@ export function InboxScreen() {
       {saved.isPending ? (
         <div className="grid gap-2 p-6">
           <span className="skeleton h-10" />
+        </div>
+      ) : saved.isError ? (
+        <div className="screen-pad">
+          <ResourceState queries={[saved]} />
         </div>
       ) : !saved.data?.length ? (
         <EmptyState
@@ -122,13 +139,16 @@ export function InboxScreen() {
         </EmptyState>
       ) : (
         <div className="jobs-layout">
-          <nav aria-label={t("savedSearches")} className="studio-nav w-[250px] flex-none">
+          <nav aria-label={t("savedSearches")} className="inbox-list">
             {saved.data.map((item) => (
               <button
                 aria-current={current?.id === item.id ? "page" : undefined}
-                className="nav-item h-auto min-h-[44px] items-start py-2"
+                className="nav-item"
                 key={item.id}
-                onClick={() => setSelected(item.id)}
+                onClick={() => {
+                  setSelected(item.id);
+                  setOpenedFrom(null);
+                }}
                 type="button"
               >
                 {item.notify ? (
@@ -137,19 +157,21 @@ export function InboxScreen() {
                   <BellOff aria-hidden="true" className="mt-0.5" />
                 )}
                 <span className="grid min-w-0 flex-1 gap-0.5">
-                  <span className="nav-label">{item.name}</span>
-                  <span className="truncate text-[11.5px] text-[var(--text-tertiary)]">
-                    {tf("alertsCheckedAgo", { when: formatRelative(item.lastCheckedAt) ?? "" })}
-                  </span>
+                  <span className="nav-label" title={item.name}>{item.name}</span>
+                  {item.lastCheckedAt && (
+                    <span className="inbox-time truncate">
+                      {tf("alertsCheckedAgo", { when: formatRelative(item.lastCheckedAt) ?? "" })}
+                    </span>
+                  )}
                 </span>
                 {item.unread ? <span className="nav-unread">{item.unread}</span> : null}
               </button>
             ))}
           </nav>
           {current ? (
-            <div className="jobs-main">
-              <div className="flex flex-wrap items-center gap-2 border-b border-[var(--line)] px-5 py-2.5">
-                <h2 className="m-0 text-[13.5px] font-semibold">{current.name}</h2>
+            <div className="jobs-main" key={current.id} data-handoff={selected !== null}>
+              <div className="inbox-summary">
+                <h2>{current.name}</h2>
                 <div className="chips">
                   {getActiveFilterChips(draftFor(current)).map((chip) => (
                     <span className="chip" key={chip.id}>
@@ -162,29 +184,29 @@ export function InboxScreen() {
                     </span>
                   ) : null}
                 </div>
-                <span className="ml-auto flex gap-1">
+                <span className="inbox-actions">
                   <Button onClick={() => runSearch(draftFor(current), current.id)} size="sm">
                     {t("openInSearch")}
                   </Button>
                   <Button
-                    aria-pressed={current.notify}
+                    disabled={toggleNotify.isPending}
                     onClick={() => toggleNotify.mutate(current)}
                     size="sm"
                     title={t("savedSearchNotifyHint")}
                     variant="ghost"
                   >
                     {current.notify ? <Bell aria-hidden="true" /> : <BellOff aria-hidden="true" />}
-                    {current.notify ? t("notificationsOn") : t("notificationsOff")}
+                    {current.notify ? t("notificationsOff") : t("notificationsOn")}
                   </Button>
                   {current.unread > 0 ? (
-                    <Button onClick={() => markRead.mutate(current.id)} size="sm" variant="ghost">
-                      {t("alertsMarkRead")}
+                    <Button disabled={markRead.isPending} onClick={() => markRead.mutate(current.id)} size="sm" variant="ghost">
+                      {t("alertsMarkAllRead")}
                     </Button>
                   ) : null}
                   <Button
                     aria-label={t("delete")}
                     icon
-                    onClick={() => remove.mutate(current.id)}
+                    onClick={() => setConfirmDelete(current)}
                     size="sm"
                     variant="ghost"
                   >
@@ -192,10 +214,15 @@ export function InboxScreen() {
                   </Button>
                 </span>
               </div>
-              <div className="feed">
+              {items.length >= 200 && <p className="results-meta">{jobText("alertsCap")}</p>}
+              <div className="feed" data-profile="false">
                 {alerts.isPending ? (
                   <div className="grid gap-2 p-5">
                     <span className="skeleton h-12" />
+                  </div>
+                ) : alerts.isError ? (
+                  <div className="screen-pad">
+                    <ResourceState queries={[alerts]} />
                   </div>
                 ) : items.length === 0 ? (
                   <EmptyState title={t("alertsEmpty")}>{t("alertsEmptyHint")}</EmptyState>
@@ -208,8 +235,11 @@ export function InboxScreen() {
                         job={job}
                         key={job.id}
                         matchProps={{ breakdown: undefined, hasProfile: false }}
-                        onSelect={() => selectJob(job.id)}
-                        selected={selectedJob === job.id}
+                        onSelect={() => {
+                          setOpenedFrom(current.id);
+                          selectJob(job.id);
+                        }}
+                        selected={jobInList && selectedJob === job.id}
                         tabIndex={0}
                         total={items.length}
                       />
@@ -220,10 +250,37 @@ export function InboxScreen() {
             </div>
           ) : null}
           {jobInList ? (
-            <JobDetail active jobId={selectedJob} key={selectedJob} onClose={() => selectJob(null)} />
+            <JobDetail
+              active
+              jobId={selectedJob}
+              key={selectedJob}
+              onClose={() => {
+                setOpenedFrom(null);
+                selectJob(null);
+              }}
+            />
           ) : null}
         </div>
       )}
+      <Dialog
+        open={confirmDelete !== null}
+        title={t("delete") + "?"}
+        onClose={() => setConfirmDelete(null)}
+        footer={
+          <>
+            <Button onClick={() => setConfirmDelete(null)} disabled={remove.isPending}>{t("cancel")}</Button>
+            <Button
+              variant="danger"
+              disabled={remove.isPending}
+              onClick={() => confirmDelete && remove.mutate(confirmDelete.id)}
+            >
+              {t("delete")}
+            </Button>
+          </>
+        }
+      >
+        {t("savedSearchActive")}: <strong>{confirmDelete?.name}</strong>
+      </Dialog>
     </section>
   );
 }

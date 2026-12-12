@@ -1,0 +1,116 @@
+/* Keep the workspace at absolute black. Lift only actionable objects,
+   controls and transient overlays, without tinting the canvas behind them. */
+@media (forced-colors: none) {
+  html[data-theme="dark"] :is(.sidebar, .screen-body:has(.report-stack), .board-screen .board,
+      .inbox-list, .studio-nav, .settings-nav) {
+    background-color: var(--bg);
+  }
+
+  html[data-theme="dark"] :is(.titlebar-command, .input-group, .input, .textarea,
+      .select:not(.sort-by .select), .emmy-composer-shell, .dialog-foot) {
+    background-color: var(--raised);
+  }
+  html[data-theme="dark"] .titlebar-command:active,
+  html[data-theme="dark"] .segmented button[aria-pressed="true"] {
+    background-color: var(--surface-3);
+  }
+  html[data-theme="dark"] :is(.input-group, .input, .textarea, .select:not(.sort-by .select),
+      .emmy-composer-shell):not(:focus-within, [aria-invalid="true"], :disabled) {
+    border-color: #606060;
+  }
+  html[data-theme="dark"] :is(.input-group, .emmy-composer-shell):focus-within {
+    border-color: var(--focus);
+  }
+
+  /* Light catches the top edge of a draggable card. The tint is part of
+     the card itself, so the empty column stays black while dragging. */
+  html[data-theme="dark"] .board-screen .board-card {
+    background-color: #101010;
+    background-image: linear-gradient(to bottom, #ffffff07, transparent 78%);
+    border-color: #393939 #303030 #282828;
+    box-shadow: inset 0 1px 0 #ffffff06, 0 3px 8px #0006;
+  }
+  html[data-theme="dark"] .board-screen .board-card:hover {
+    background-color: #19191b;
+    border-color: #626882;
+    box-shadow: inset 0 1px 0 #ffffff0a, 0 4px 12px #0008;
+  }
+  html[data-theme="dark"] .board-screen .board-card:focus-visible,
+  html[data-theme="dark"] .board-screen .board-flight .board-card {
+    background-color: #171921;
+    border-color: var(--focus);
+  }
+  html[data-theme="dark"] .board-screen .board-card:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 1px;
+  }
+
+  /* Separate the overlay, the recessed query fields and the selected result. */
+  html[data-theme="dark"] .dialog {
+    background: linear-gradient(to bottom, #ffffff08, transparent 110px), #101010;
+    box-shadow: 0 0 0 1px #444, inset 0 1px 0 #ffffff12, 0 22px 70px #000c;
+  }
+  html[data-theme="dark"] .dialog.palette { border-color: transparent; }
+  html[data-theme="dark"] .palette-footer { background: var(--raised); }
+  html[data-theme="dark"] .palette [cmdk-item][data-selected=true] {
+    background: #212641;
+    box-shadow: inset 3px 0 0 var(--chart-1);
+  }
+  html[data-theme="dark"] .palette-scopes button[aria-pressed=true] {
+    background: #1c2035;
+    box-shadow: inset 0 0 0 1px var(--accent-line);
+  }
+  html[data-theme="dark"] :is(.popover, .toast) {
+    background-color: #131313;
+    box-shadow: 0 0 0 1px #404040, inset 0 1px 0 #ffffff0d, 0 12px 32px #000b;
+  }
+  html[data-theme="dark"] .popover :is(.menu-item:hover:not(:disabled), .menu-item:focus-visible, [aria-selected=true]) {
+    background-color: #212641;
+  }
+  html[data-theme="dark"] .titlebar-command {
+    border-color: #424242;
+    box-shadow: inset 0 1px 0 #ffffff07;
+  }
+  html[data-theme="dark"] .btn:not(.btn-primary, .btn-ghost, .btn-emmy, .btn-danger, [data-pressed=true], [aria-pressed=true]) {
+    background-color: #171717;
+    border-color: #414141;
+    box-shadow: inset 0 1px 0 #ffffff0a;
+  }
+  html[data-theme="dark"] .btn-primary {
+    box-shadow: inset 0 1px 0 #ffffff24, inset 0 -1px 0 #0002;
+  }
+  html[data-theme="dark"] .titlebar-command:hover,
+  html[data-theme="dark"] .btn:hover:not(:disabled, .btn-primary, .btn-ghost, .btn-emmy, .btn-danger, [data-pressed=true], [aria-pressed=true]) {
+    background-color: #232323;
+    border-color: #626262;
+  }
+
+  /* A truthful preview of OLED mode in Settings, including System's split view. */
+  html[data-theme="dark"] .theme-sample[data-scheme="dark"] { background: var(--bg); }
+  html[data-theme="dark"] .theme-sample[data-scheme="dark"] span:first-child { background: var(--line-strong); }
+  html[data-theme="dark"] .theme-sample[data-scheme="dark"] span:last-child {
+    background: var(--bg);
+    box-shadow: inset 0 0 0 1px var(--line);
+  }
+  html[data-theme="dark"] .theme-sample[data-scheme="system"] { background: linear-gradient(110deg, #eff0f4 50%, var(--bg) 50%); }
+  html[data-theme="dark"] .theme-sample[data-scheme="system"] span:first-child { background: linear-gradient(110deg, #dcdee5 58%, var(--line-strong) 58%); }
+  html[data-theme="dark"] .theme-sample[data-scheme="system"] span:last-child { background: linear-gradient(110deg, white 30%, var(--bg) 30%); }
+}
+
+/* Let Windows High Contrast own all colors. Restate selection and popup edges
+   as real outlines, because the browser removes background fills and shadows. */
+@media (forced-colors: active) {
+  html[data-theme="dark"] :is(.dialog, .popover, .toast) { outline: 1px solid CanvasText; }
+  @container jobs (max-width: 636px) {
+    /* High Contrast replaces transparent text. Keep the compact native
+       selector's caption away from the icon without hiding its options. */
+    html[data-theme="dark"] .sort-by .select { text-indent: 100%; }
+    html[data-theme="dark"] .sort-by option { text-indent: 0; }
+    html[data-theme="dark"] .sort-by:focus-within { outline: 2px solid Highlight; }
+  }
+  html[data-theme="dark"] :is(.job-row[aria-current="true"], .recommendation[aria-current="true"],
+      .segmented button[aria-pressed="true"], .tab[aria-selected="true"], .calendar-cell[data-today="true"]) {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}

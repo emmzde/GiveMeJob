@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { application, backup, desktop } from "@/test/desktop";
 import { setTauriAdapterOverride } from "@/lib/tauri/adapter";
 import { t, type MessageKey } from "@/lib/i18n";
+import { defaultAppSettings } from "@/lib/system";
 import { useAppUiStore } from "@/app/store/appUiStore";
 
 afterEach(() => setTauriAdapterOverride(null));
@@ -17,6 +18,34 @@ async function navigate(key: MessageKey) {
 }
 
 describe("v2 desktop journeys", () => {
+  it("keeps a profile read failure distinct from a new installation", async () => {
+    const { invoke, responses } = desktop(true, { app_settings: null });
+    await screen.findByText(t("profileLockedTitle"));
+    expect(screen.queryByText(t("upgradeTitle"))).toBeNull();
+    expect(invoke.mock.calls.flat()).not.toContain("save_app_settings");
+    expect(invoke.mock.calls.flat()).not.toContain("sync_start");
+    responses.app_settings = { ...defaultAppSettings, onboardingCompleted: true };
+    await click("retry");
+    await screen.findByText("Data engineer");
+  });
+
+  it("does not show an earlier up-to-date result when a later check fails", async () => {
+    desktop(true, {
+      last_update_info: {
+        currentVersion: "2.0.0", latestVersion: "2.0.0", available: false,
+        releaseUrl: "https://github.com/emmzde/GiveMeJob/releases", notes: null, publishedAt: null,
+      },
+      check_for_updates: null,
+    });
+    await navigate("navSettings");
+    await click("updates");
+    await screen.findByText(t("upToDate"));
+    await click("checkUpdates");
+    await screen.findByText(t("updateError"));
+    expect(screen.queryByText(t("upToDate"))).toBeNull();
+    expect(screen.queryByText(t("releasePage"))).toBeNull();
+  });
+
   it("asks before networking and remembers an offline first launch", async () => {
     const { invoke } = desktop(false);
     await click("next");
@@ -124,6 +153,34 @@ describe("v2 desktop journeys", () => {
       }),
     );
   });
+  it("keeps the selected job while switching layout or language", async () => {
+    desktop();
+    await screen.findByText("Data engineer");
+    await click("nextJob");
+    await screen.findByRole("heading", { name: "Data engineer" });
+    await click("listOnly");
+    expect(screen.queryByRole("complementary", { name: t("jobDetails") })).not.toBeInTheDocument();
+    await click("splitView");
+    await screen.findByRole("heading", { name: "Data engineer" });
+    await navigate("navSettings");
+    fireEvent.click(await screen.findByRole("button", { name: "English" }));
+    await navigate("navSearch");
+    expect(await screen.findByRole("heading", { name: "Data engineer" })).toBeVisible();
+  });
+  it("filters board and table by the same query and opens the original application", async () => {
+    desktop(true, {
+      list_applications: [application, { ...application, id: "another", company: "Contoso", title: "Designer" }],
+    });
+    await navigate("navBoard");
+    const filter = await screen.findByRole("searchbox", { name: t("boardFilter") });
+    fireEvent.change(filter, { target: { value: "Acme" } });
+    fireEvent.click(screen.getByRole("tab", { name: t("boardViewList") }));
+    const table = await screen.findByRole("table", { name: t("navBoard") });
+    expect(within(table).queryByText("Contoso")).not.toBeInTheDocument();
+    fireEvent.click(within(table).getByText(application.title));
+    await screen.findByRole("dialog");
+    expect(useAppUiStore.getState().applicationId).toBe(application.id);
+  });
   it("creates a backup and asks for confirmation before restoring", async () => {
     const { invoke } = desktop();
     await navigate("navSettings");
@@ -134,7 +191,11 @@ describe("v2 desktop journeys", () => {
     await screen.findByText(t("restoreTitle"));
     expect(invoke.mock.calls.flat()).not.toContain("restore_backup");
     await click("backupRestore");
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith("restore_backup", { request: { path: backup.path } }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("restore_backup", {
+        request: { path: backup.path, expectedSha256: backup.manifest.databaseSha256 },
+      }),
+    );
     await screen.findByText(t("backupRestored"));
     expect(screen.queryByText(t("upgradeTitle"))).toBeNull();
   });

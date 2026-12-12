@@ -1,6 +1,9 @@
 import { ArrowUpRight } from "lucide-react";
 
+import { SourceCredit } from "@/components/SourceCredit";
 import { formatSalaryRange, normalizeJobTitle } from "@/features/feed/jobPresentation";
+import { matchCopy } from "@/features/match/matchCopy";
+import { hasEvidence } from "@/features/match/matchPresentation";
 import type { EmmyComparison } from "@/lib/emmy";
 import { t } from "@/lib/i18n";
 
@@ -13,7 +16,7 @@ export function EmmyComparisonTable({
 }) {
   return (
     <div className="mt-2 overflow-x-auto rounded-[var(--r-2)] border border-[var(--line)] bg-[var(--bg)]">
-      <table className="min-w-[520px] border-collapse text-[11px] leading-4">
+      <table className="min-w-[520px] border-collapse text-xs leading-4">
         <caption className="sr-only">{t("emmyComparison")}</caption>
         <thead>
           <tr>
@@ -38,6 +41,7 @@ export function EmmyComparisonTable({
                   <ArrowUpRight aria-hidden="true" className="mt-px size-3 shrink-0" />
                 </button>
                 <span className="mt-0.5 block font-normal text-[var(--text-tertiary)]">{job.summary.company}</span>
+                <SourceCredit source={job.summary.source} jobId={job.summary.id} attribution={job.summary.attribution} />
               </th>
             ))}
           </tr>
@@ -71,9 +75,10 @@ export function EmmyComparisonTable({
           />
           <ComparisonRow
             label={t("matchLabel")}
-            values={comparison.rows.map(({ matchBreakdown }) =>
-              matchBreakdown ? `${matchBreakdown.score}%` : t("matchUnknown"),
-            )}
+            values={comparison.rows.map(({ matchBreakdown }) => {
+              if (!matchBreakdown) return t("matchUnknown");
+              return hasEvidence(matchBreakdown) ? `${matchBreakdown.score}%` : matchCopy().noData;
+            })}
           />
         </tbody>
       </table>

@@ -1,0 +1,30 @@
+.score-details.match-evidence .label small {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-secondary);
+  font-size: var(--type-meta);
+  font-variant-numeric: tabular-nums;
+}
+.score-details.match-evidence p {
+  margin: 10px 0 0;
+  font-size: var(--type-meta);
+  line-height: 1.46;
+}
+.detail-section[data-jump="match"] :is(.label, .constraint, .match-reasons li) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.comparison .match-evidence-note {
+  color: var(--text-secondary);
+  font-size: var(--type-meta);
+  margin: 0 0 12px;
+  line-height: 1.45;
+  max-width: 80ch;
+}
+.comparison .match-evidence-confidence {
+  display: block;
+  color: var(--text-secondary);
+  font-size: var(--type-meta);
+  margin-top: 5px;
+  font-variant-numeric: tabular-nums;
+}

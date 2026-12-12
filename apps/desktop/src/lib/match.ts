@@ -55,7 +55,7 @@ const matchReasonSchema = z
   .strict();
 export const matchBreakdownSchema = z
   .object({
-    score: matchScoreSchema,
+    score: matchScoreSchema.nullable(),
     components: z
       .object({
         skills: matchScoreSchema.nullable(),
@@ -78,7 +78,12 @@ export const matchBreakdownSchema = z
     constraints: z.array(matchConstraintSchema).max(20),
     confidence: matchConfidenceSchema,
   })
-  .strict();
+  .strict()
+  // Older saved Emmy turns used 0 for 0/0. Keep an actual zero when
+  // at least one factor was compared, and keep the listing's constraints.
+  .transform((value) => Object.values(value.components).some((part) => part !== null)
+    ? value
+    : { ...value, score: null });
 const jobMatchSchema = z
   .object({ jobId: jobIdSchema, breakdown: matchBreakdownSchema })
   .strict();

@@ -1,4 +1,5 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback } from "react";
 
 import { toast } from "@/app/store/toastStore";
 import type { JobId } from "@/lib/catalog";
@@ -6,8 +7,26 @@ import { t } from "@/lib/i18n";
 import { workspaceApi, workspaceKeys } from "@/lib/workspace";
 import type { Application, ApplicationPatch, Stage } from "@/lib/workspace";
 
+const updateKey = ["workspace", "update-application"] as const;
+type ApplicationUpdate = { id: string; patch: ApplicationPatch };
+
 export function useApplications() {
-  return useQuery({ queryKey: workspaceKeys.applications, queryFn: () => workspaceApi.listApplications(true) });
+  // Project pending moves over confirmed rows. An unrelated failure or refetch
+  // must never replace the entire board with an earlier optimistic snapshot.
+  const pending = useMutationState({
+    filters: { mutationKey: updateKey, status: "pending" },
+    select: (mutation) => mutation.state.variables as ApplicationUpdate,
+  });
+  const select = useCallback(
+    (rows: Application[]) => {
+      if (!pending.length) return rows;
+      return rows.map((item) =>
+        pending.reduce((row, { id, patch }) => (row.id === id ? { ...row, ...patch } : row), item),
+      );
+    },
+    [pending],
+  );
+  return useQuery({ queryKey: workspaceKeys.applications, queryFn: () => workspaceApi.listApplications(true), select });
 }
 
 export function useApplicationForJob(jobId: JobId | null) {
@@ -39,20 +58,20 @@ export function useTrackJob() {
 export function useUpdateApplication() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, patch }: { id: string; patch: ApplicationPatch }) => workspaceApi.updateApplication(id, patch),
-    onMutate: async ({ id, patch }) => {
+    mutationKey: updateKey,
+    scope: { id: "application-updates" },
+    mutationFn: ({ id, patch }: ApplicationUpdate) => workspaceApi.updateApplication(id, patch),
+    onSuccess: async (updated) => {
       await queryClient.cancelQueries({ queryKey: workspaceKeys.applications });
-      const previous = queryClient.getQueryData<Application[]>(workspaceKeys.applications);
       queryClient.setQueryData<Application[]>(workspaceKeys.applications, (current) =>
-        current?.map((item) => (item.id === id ? { ...item, ...patch } : item)),
+        current?.map((item) => (item.id === updated.id ? updated : item)),
       );
-      return { previous };
     },
-    onError: (_error, _input, context) => {
-      if (context?.previous) queryClient.setQueryData(workspaceKeys.applications, context.previous);
-      toast(t("applicationUpdateFailed"), { tone: "bad" });
+    onError: () => toast(t("applicationUpdateFailed"), { tone: "bad" }),
+    onSettled: () => {
+      // The settling mutation still counts as pending until this callback returns.
+      if (queryClient.isMutating({ mutationKey: updateKey }) === 1) invalidateWorkspace(queryClient);
     },
-    onSettled: () => invalidateWorkspace(queryClient),
   });
 }
 

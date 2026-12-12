@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { resetAppUiStore, useAppUiStore } from "@/app/store/appUiStore";
 import { createAppQueryClient } from "@/app/queryClient";
 import { Feed } from "@/features/feed/components/Feed";
+import { jobText } from "@/features/sync/presentation";
 import { jobIdSchema, searchCursorSchema } from "@/lib/catalog";
 import type { JobSummary } from "@/lib/catalog";
 import { t } from "@/lib/i18n";
@@ -121,6 +122,30 @@ describe("Feed", () => {
     expect(jobButton.querySelector(".job-row-posted")).toHaveAttribute("title", expect.stringContaining("2026"));
   });
 
+  it("keeps source credit and stale state visible without implying a publication date", () => {
+    renderFeed({ jobs: [
+      job(0, { source: "jobicy", status: "stale", firstSeenAt: "2026-07-29T20:30:03Z" }),
+      job(1, { source: "greenhouse", status: "closed" }),
+    ] });
+    const row = screen.getByRole("button", { name: /Job 1/ });
+    expect(row).toHaveTextContent("Jobicy");
+    expect(row.querySelector(".job-row-availability")).toHaveTextContent(jobText("stale"));
+    expect(row.querySelector(".job-row-posted")).toHaveAttribute("title", expect.stringContaining(jobText("noDate")));
+    expect(screen.getByRole("button", { name: /Job 2/ }).querySelector(".job-row-availability"))
+      .toHaveTextContent(jobText("closed"));
+  });
+
+  it("does not mark a future publication as new or as one minute old", () => {
+    const postedAt = new Date(Date.now() + 36 * 3_600_000).toISOString();
+    renderFeed({ jobs: [job(0, { source: "himalayas", status: "active", postedAt })] });
+    const row = screen.getByRole("button", { name: /Job 1/ });
+    expect(row.querySelector(".job-new")).toBeNull();
+    expect(row.querySelector(".job-row-posted .dot-good")).toBeNull();
+    expect(row.querySelector(".job-row-posted")).not.toHaveTextContent(/^1 мин/);
+    expect(row.querySelector("button")).toBeNull();
+    expect(screen.getByRole("button", { name: "Himalayas" })).toHaveAttribute("type", "button");
+  });
+
   it("uses virtual rows for accumulated results", async () => {
     const heightSpy = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(640);
     const widthSpy = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(520);
@@ -135,6 +160,14 @@ describe("Feed", () => {
     expect(measuredRow?.style.height).toBe("");
     heightSpy.mockRestore();
     widthSpy.mockRestore();
+  });
+
+  it("starts virtualization on the first full page to preserve the scroll position at page two", () => {
+    renderFeed({
+      jobs: Array.from({ length: 40 }, (_, i) => job(i)),
+      nextCursor: searchCursorSchema.parse("page-two"),
+    });
+    expect(document.querySelector('[data-virtualized="true"]')).toBeInTheDocument();
   });
 
   it("requests the next cursor near the end of the virtual range", async () => {

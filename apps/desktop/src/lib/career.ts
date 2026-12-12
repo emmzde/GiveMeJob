@@ -78,8 +78,26 @@ const skillDemandSchema = z.object({
   share: z.number(),
   recentShare: z.number().nullable(),
 });
-const groupSalarySchema = z.object({ key: z.string(), count: z.number(), salary: salaryStatsSchema.nullable() });
+const groupSalarySchema = z.object({
+  key: z.string(),
+  count: z.number(),
+  sampleSize: z.number().int().nonnegative().optional(),
+  salary: salaryStatsSchema.nullable(),
+});
+
+// Kept optional in reports: older, locally stored Studio outlooks predate
+// these observations and must remain readable without fabricating freshness.
+const evidenceSchema = z.object({
+  snapshotJobs: z.number().int().nonnegative(),
+  snapshotAt: z.string().nullable(),
+  staleJobs: z.number().int().nonnegative(),
+  datedJobs: z.number().int().nonnegative(),
+  earliestPostedAt: z.string().nullable(),
+  latestPostedAt: z.string().nullable(),
+});
 export const marketOverviewSchema = z.object({
+  evidence: evidenceSchema.optional(),
+  recentJobs: z.number().int().nonnegative().optional(),
   total: z.number(),
   withSalary: z.number(),
   skills: z.array(skillDemandSchema),
@@ -102,11 +120,15 @@ const gapSkillSchema = z.object({
   share: z.number(),
   salaryPremium: z.number().nullable(),
   salarySample: z.number(),
+  comparisonSample: z.number().int().nonnegative().optional(),
   pairsWith: z.array(z.string()),
 });
 export const skillGapSchema = z.object({
   targetRoles: z.array(z.string()),
   targetJobs: z.number(),
+  evidence: evidenceSchema.optional(),
+  coverageSample: z.number().int().nonnegative().optional(),
+  salarySample: z.number().int().nonnegative().optional(),
   strengths: z.array(gapSkillSchema),
   gaps: z.array(gapSkillSchema),
   plan: z.array(z.object({ phase: z.number(), skill: gapSkillSchema, reason: z.string() })),
@@ -116,15 +138,23 @@ export const skillGapSchema = z.object({
 });
 export const careerReportSchema = z.object({
   roleFits: z.array(
-    z.object({ title: z.string(), jobCount: z.number(), fitShare: z.number(), salary: salaryStatsSchema.nullable() }),
+    z.object({
+      title: z.string(),
+      jobCount: z.number(),
+      fitShare: z.number(),
+      salary: salaryStatsSchema.nullable(),
+      sampleSize: z.number().int().nonnegative().optional(),
+    }),
   ),
   salaryForTarget: salaryStatsSchema.nullable(),
   expectedSalaryPercentile: z.number().nullable(),
   gap: skillGapSchema,
 });
 const recommendationSchema = z.object({
+  snapshotAt: z.string().nullable().optional(),
+  sampleSize: z.number().int().nonnegative().optional(),
   job: jobSummarySchema,
-  score: z.number(),
+  score: z.number().int().min(0).max(100).nullable(),
   matched: z.array(z.string()),
   missing: z.array(z.string()),
   blockers: z.number(),

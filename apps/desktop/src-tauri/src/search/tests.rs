@@ -835,6 +835,43 @@ fn suggestion_is_not_applied_and_only_appears_for_weak_first_page() {
 }
 
 #[test]
+fn relevance_first_page_counts_the_full_ranked_set_without_disturbing_cursors() {
+    let connection = fixture_catalog();
+    for text in [
+        "разработчик",
+        "Python",
+        "Python Developer",
+        "zzznosuchskill",
+    ] {
+        let mut query = search_query();
+        query.text = text.to_owned();
+        query.limit = 1;
+        let expected = filtered_ids(&connection, &query);
+        let first = search_catalog(&connection, &query, "catalog-v1").expect("ranked first page");
+        assert_eq!(first.total, Some(expected.len() as u64), "{text}");
+        assert_eq!(first.next_cursor.is_some(), expected.len() > 1, "{text}");
+        if let Some(cursor) = first.next_cursor {
+            let mut next = query.clone();
+            next.cursor = Some(cursor);
+            let second =
+                search_catalog(&connection, &next, "catalog-v1").expect("ranked next page");
+            assert_eq!(second.total, None);
+            assert_ne!(first.items[0].id, second.items[0].id);
+        }
+        let ordered = collect_all_ids(&connection, query.clone());
+        query.limit = 50;
+        let single = collect_all_ids(&connection, query);
+        assert_eq!(ordered, single, "{text}");
+        let mut ids = ordered
+            .iter()
+            .map(|id| id.parse::<i64>().expect("numeric ID"))
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, expected, "{text}");
+    }
+}
+
+#[test]
 fn only_first_page_contains_exact_total() {
     let connection = fixture_catalog();
     let query = search_query();

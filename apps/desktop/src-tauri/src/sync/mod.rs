@@ -6,6 +6,10 @@
 //! behind a single writer lock so readers (search) are never blocked for long.
 
 pub(crate) mod http;
+mod jobicy;
+mod public_jobs;
+#[cfg(test)]
+mod release_checks;
 pub(crate) mod sources;
 
 use std::{
@@ -17,7 +21,7 @@ use std::{
     },
 };
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Semaphore;
@@ -25,10 +29,9 @@ use tokio::sync::Semaphore;
 use self::{
     http::{FetchError, Fetcher},
     sources::{
-        arbeitnow_page_url, ashby_url, greenhouse_job_url, greenhouse_list_url, lever_url,
-        parse_arbeitnow, parse_ashby, parse_greenhouse_job, parse_greenhouse_stubs,
-        parse_himalayas, parse_jobicy, parse_lever, parse_remoteok, SourceKind, HIMALAYAS_API,
-        JOBICY_API, REMOTEOK_API,
+        arbeitnow_page_url, ashby_url, greenhouse_list_url, lever_url, parse_arbeitnow,
+        parse_ashby, parse_greenhouse_job, parse_himalayas, parse_lever, parse_remoteok,
+        SourceKind, HIMALAYAS_API, REMOTEOK_API,
     },
 };
 use crate::{
@@ -41,10 +44,11 @@ use crate::{
     timeutil::{now_rfc3339, now_unix, parse_iso8601, DAY_SECONDS},
 };
 
-const HIMALAYAS_HEAD_PAGES: usize = 100;
-const HIMALAYAS_BACKFILL_PAGES: usize = 120;
+// Keep the anonymous shared quota in mind. Refresh the head, then resume
+// the next bounded portion using the provider's opaque continuation.
+const HIMALAYAS_HEAD_PAGES: usize = 20;
+const HIMALAYAS_BACKFILL_PAGES: usize = 40;
 const ARBEITNOW_MAX_PAGES: u32 = 25;
-const GREENHOUSE_CONTENT_LISTING_THRESHOLD: usize = 15;
 const BOARD_CONCURRENCY: usize = 4;
 const FX_API: &str = "https://api.frankfurter.dev/v1/latest?base=USD";
 
@@ -90,7 +94,8 @@ struct SourceRow {
 #[derive(Debug, Default)]
 struct SourceResult {
     jobs: Vec<IncomingJob>,
-    confirmed: Vec<String>,
+    fetched: Option<usize>,
+    jobicy_status: Vec<(String, jobicy::Availability)>,
     complete: bool,
     cursor: Option<Option<String>>,
 }
@@ -100,6 +105,43 @@ struct SyncShared {
     write_lock: Mutex<()>,
     counts: Mutex<SyncCounts>,
     done: Mutex<u32>,
+}
+
+fn still_enabled(connection: &Connection, id: &str) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sync_sources WHERE id=?1 AND enabled=1)",
+        [id],
+        |r| r.get(0),
+    )
+}
+
+/// Sources can be switched off while waiting in the queue or between pages.
+/// Never keep a read transaction open across a network await.
+struct SelectedFetcher<'a> {
+    inner: &'a dyn Fetcher,
+    library: &'a Path,
+    id: &'a str,
+    cancel: &'a AtomicBool,
+}
+
+impl Fetcher for SelectedFetcher<'_> {
+    fn get_json<'a>(&'a self, url: &'a str) -> http::FetchFuture<'a> {
+        Box::pin(async move {
+            let path = self.library.to_owned();
+            let id = self.id.to_owned();
+            let enabled = tokio::task::spawn_blocking(move || {
+                let db =
+                    crate::catalog::readonly_connection(&path).map_err(|_| FetchError::Disabled)?;
+                still_enabled(&db, &id).map_err(|_| FetchError::Disabled)
+            })
+            .await
+            .map_err(|_| FetchError::Disabled)??;
+            if !enabled || self.cancel.load(Ordering::Acquire) {
+                return Err(FetchError::Disabled);
+            }
+            self.inner.get_json(url).await
+        })
+    }
 }
 
 fn load_sources(library: &Path) -> rusqlite::Result<Vec<SourceRow>> {
@@ -133,6 +175,79 @@ fn load_sources(library: &Path) -> rusqlite::Result<Vec<SourceRow>> {
         .collect())
 }
 
+/// Keep eligibility in the local catalog. The same limits apply to manual,
+/// scheduled, source-specific, failed and interrupted passes.
+pub(crate) fn eligible_at(
+    kind: &str,
+    last_attempt: Option<&str>,
+    retry_after: Option<&str>,
+) -> i64 {
+    let cooldown = SourceKind::parse(kind).map_or(3600, SourceKind::cooldown);
+    last_attempt
+        .and_then(parse_iso8601)
+        .map_or(0, |at| at + cooldown)
+        .max(retry_after.and_then(parse_iso8601).unwrap_or(0))
+}
+
+pub(crate) fn earliest_source(connection: &Connection) -> rusqlite::Result<Option<i64>> {
+    let mut statement = connection.prepare(
+        "SELECT s.kind, s.last_attempt_at, m.retry_after_at FROM sync_sources AS s
+         LEFT JOIN source_metrics AS m ON m.source_id = s.id WHERE s.enabled = 1",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(eligible_at(
+            &row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?.as_deref(),
+            row.get::<_, Option<String>>(2)?.as_deref(),
+        ))
+    })?;
+    Ok(rows
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .min())
+}
+
+fn ready_sources(library: &Path, ids: Option<&[String]>) -> Result<Vec<SourceRow>, String> {
+    let mut sources = load_sources(library).map_err(|_| "library".to_owned())?;
+    if let Some(ids) = ids {
+        sources.retain(|source| ids.contains(&source.id));
+        if sources.len() != ids.len() {
+            return Err("sync_no_sources".to_owned());
+        }
+    }
+    if sources.is_empty() {
+        return Err("sync_no_sources".to_owned());
+    }
+    let jobicy_only = sources.len() == 1 && sources[0].kind == SourceKind::Jobicy;
+    let mut connection = open_writable(library).map_err(|_| "library".to_owned())?;
+    let tx = connection.transaction().map_err(|_| "library".to_owned())?;
+    let mut ready = Vec::new();
+    let now = now_unix();
+    for source in sources {
+        let claimed = tx.execute(
+            "UPDATE sync_sources SET last_attempt_at = ?1
+             WHERE id = ?2 AND enabled = 1
+               AND (last_attempt_at IS NULL OR last_attempt_at <= ?3)
+               AND NOT EXISTS (SELECT 1 FROM source_metrics WHERE source_id = ?2 AND retry_after_at > ?1)",
+            params![crate::timeutil::unix_to_rfc3339(now), source.id,
+                crate::timeutil::unix_to_rfc3339(now - source.kind.cooldown())],
+        ).map_err(|_| "library".to_owned())?;
+        if claimed == 1 {
+            ready.push(source);
+        }
+    }
+    tx.commit().map_err(|_| "library".to_owned())?;
+    if ready.is_empty() {
+        return Err(if jobicy_only {
+            "jobicy_cooldown"
+        } else {
+            "sources_cooldown"
+        }
+        .to_owned());
+    }
+    Ok(ready)
+}
+
 fn known_ids(library: &Path, source: &str, prefix: Option<&str>) -> HashSet<String> {
     let Ok(connection) = open_writable(library) else {
         return HashSet::new();
@@ -148,6 +263,37 @@ fn known_ids(library: &Path, source: &str, prefix: Option<&str>) -> HashSet<Stri
         Ok(rows)
     })();
     result.unwrap_or_default()
+}
+
+async fn himalayas_page(
+    fetcher: &dyn Fetcher,
+    cursor: Option<&str>,
+) -> Result<(Vec<IncomingJob>, Option<String>), FetchError> {
+    let mut url = reqwest::Url::parse(HIMALAYAS_API).map_err(|_| FetchError::Decode)?;
+    url.query_pairs_mut().append_pair("limit", "20");
+    if let Some(value) = cursor {
+        url.query_pairs_mut().append_pair("cursor", value);
+    }
+    let raw = fetcher.get_json(url.as_str()).await?;
+    let items = raw
+        .get("jobs")
+        .and_then(Value::as_array)
+        .ok_or(FetchError::Decode)?;
+    let (jobs, next) = parse_himalayas(&raw);
+    let bad_cursor = raw.get("nextCursor").is_some_and(|v| {
+        !v.is_null()
+            && v.as_str()
+                .is_none_or(|s| s.trim().is_empty() || s.len() > 4096)
+    });
+    if bad_cursor
+        || items.len() > 20
+        || (items.is_empty() && next.is_some())
+        || jobs.len() != items.len()
+        || (cursor.is_some() && next.as_deref() == cursor)
+    {
+        return Err(FetchError::Decode);
+    }
+    Ok((jobs, next))
 }
 
 async fn fetch_source(
@@ -170,11 +316,7 @@ async fn fetch_source(
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let url = match &cursor {
-                    Some(value) => format!("{HIMALAYAS_API}?limit=20&cursor={value}"),
-                    None => format!("{HIMALAYAS_API}?limit=20"),
-                };
-                let (jobs, next) = parse_himalayas(&fetcher.get_json(&url).await?);
+                let (jobs, next) = himalayas_page(fetcher, cursor.as_deref()).await?;
                 let unknown = jobs
                     .iter()
                     .filter(|job| !known.contains(&job.source_job_id))
@@ -186,120 +328,62 @@ async fn fetch_source(
                 }
             }
             // Continue a previous backfill, or start one from where the head pass ended.
-            let mut backfill = source.cursor.clone().or(cursor);
+            let mut backfill = cursor.as_ref().and(source.cursor.clone()).or(cursor);
             for _ in 0..HIMALAYAS_BACKFILL_PAGES {
                 let Some(value) = backfill.clone() else { break };
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let url = format!("{HIMALAYAS_API}?limit=20&cursor={value}");
-                match fetcher.get_json(&url).await {
-                    Ok(page) => {
-                        let (jobs, next) = parse_himalayas(&page);
-                        result.jobs.extend(jobs);
-                        backfill = next;
-                    }
-                    Err(_) => break,
-                }
+                let (jobs, next) = himalayas_page(fetcher, Some(&value)).await?;
+                result.jobs.extend(jobs);
+                backfill = next;
             }
             result.cursor = Some(backfill);
             Ok(result)
         }
-        SourceKind::Greenhouse => {
+        SourceKind::Greenhouse | SourceKind::Lever | SourceKind::Ashby => {
             let board = source.board.as_deref().ok_or(FetchError::NotFound)?;
-            let listing = match fetcher.get_json(&greenhouse_list_url(board, false)).await {
-                Ok(value) => value,
-                Err(FetchError::NotFound) => {
-                    return Ok(SourceResult {
-                        complete: true,
-                        ..SourceResult::default()
-                    })
-                }
-                Err(error) => return Err(error),
+            // Request content in the listing itself. A known ID is not proof
+            // that the title, location, deadline or description is unchanged.
+            let url = match source.kind {
+                SourceKind::Greenhouse => greenhouse_list_url(board, true),
+                SourceKind::Lever => lever_url(board),
+                _ => ashby_url(board),
             };
-            let stubs = parse_greenhouse_stubs(&listing);
-            let prefix = format!("{}:", board.to_lowercase());
-            let known = {
-                let library = library.to_path_buf();
-                let prefix = prefix.clone();
-                tokio::task::spawn_blocking(move || {
-                    known_ids(&library, "greenhouse", Some(&prefix))
-                })
-                .await
-                .unwrap_or_default()
-            };
-            let mut result = SourceResult {
-                complete: true,
-                ..SourceResult::default()
-            };
-            let mut new_ids = Vec::new();
-            for stub in &stubs {
-                let key = format!("{prefix}{}", stub.id);
-                if known.contains(&key) {
-                    result.confirmed.push(key);
-                } else {
-                    new_ids.push(stub.id.clone());
-                }
+            // An unavailable board or malformed envelope is not an empty one.
+            let listing = fetcher.get_json(&url).await?;
+            let items = if source.kind == SourceKind::Lever {
+                listing.as_array()
+            } else {
+                listing.get("jobs").and_then(Value::as_array)
             }
-            if new_ids.len() > GREENHOUSE_CONTENT_LISTING_THRESHOLD {
-                let full = fetcher.get_json(&greenhouse_list_url(board, true)).await?;
-                let wanted = new_ids.iter().collect::<HashSet<_>>();
-                for item in full
-                    .get("jobs")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    let id = item
-                        .get("id")
-                        .map(|value| value.to_string().trim_matches('"').to_owned());
-                    if id.as_ref().is_some_and(|id| wanted.contains(id)) {
-                        if let Some(job) = parse_greenhouse_job(board, &source.label, item) {
-                            result.jobs.push(job);
-                        }
+            .ok_or(FetchError::Decode)?;
+            let mut expected = items.len();
+            let jobs = match source.kind {
+                SourceKind::Greenhouse => {
+                    if listing
+                        .pointer("/meta/total")
+                        .is_some_and(|total| total.as_u64() != Some(items.len() as u64))
+                    {
+                        return Err(FetchError::Decode);
                     }
+                    items
+                        .iter()
+                        .filter_map(|item| parse_greenhouse_job(board, &source.label, item))
+                        .collect()
                 }
-            } else {
-                for id in new_ids {
-                    if cancel.load(Ordering::Relaxed) {
-                        result.complete = false;
-                        break;
-                    }
-                    match fetcher.get_json(&greenhouse_job_url(board, &id)).await {
-                        Ok(item) => {
-                            if let Some(job) = parse_greenhouse_job(board, &source.label, &item) {
-                                result.jobs.push(job);
-                            }
-                        }
-                        Err(FetchError::NotFound) => {}
-                        Err(error) => return Err(error),
-                    }
+                SourceKind::Lever => parse_lever(board, &source.label, &listing),
+                _ => {
+                    expected = items
+                        .iter()
+                        .filter(|item| item.get("isListed").and_then(Value::as_bool) != Some(false))
+                        .count();
+                    parse_ashby(board, &source.label, &listing)
                 }
+            };
+            if jobs.len() != expected || advertises_more(&listing) {
+                return Err(FetchError::Decode);
             }
-            Ok(result)
-        }
-        SourceKind::Lever | SourceKind::Ashby => {
-            let board = source.board.as_deref().ok_or(FetchError::NotFound)?;
-            let url = if source.kind == SourceKind::Lever {
-                lever_url(board)
-            } else {
-                ashby_url(board)
-            };
-            let listing = match fetcher.get_json(&url).await {
-                Ok(value) => value,
-                Err(FetchError::NotFound) => {
-                    return Ok(SourceResult {
-                        complete: true,
-                        ..SourceResult::default()
-                    })
-                }
-                Err(error) => return Err(error),
-            };
-            let jobs = if source.kind == SourceKind::Lever {
-                parse_lever(board, &source.label, &listing)
-            } else {
-                parse_ashby(board, &source.label, &listing)
-            };
             Ok(SourceResult {
                 jobs,
                 complete: true,
@@ -308,31 +392,152 @@ async fn fetch_source(
         }
         SourceKind::Arbeitnow => {
             let mut result = SourceResult::default();
-            let mut reached_end = false;
             for page in 1..=ARBEITNOW_MAX_PAGES {
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let (jobs, has_next) =
-                    parse_arbeitnow(&fetcher.get_json(&arbeitnow_page_url(page)).await?);
+                let raw = fetcher.get_json(&arbeitnow_page_url(page)).await?;
+                let expected = raw
+                    .get("data")
+                    .and_then(Value::as_array)
+                    .ok_or(FetchError::Decode)?;
+                let (jobs, has_next) = parse_arbeitnow(&raw);
+                if jobs.len() != expected.len() || raw.pointer("/links/next").is_none() {
+                    return Err(FetchError::Decode);
+                }
                 result.jobs.extend(jobs);
                 if !has_next {
-                    reached_end = true;
                     break;
                 }
             }
-            result.complete = reached_end;
+            // A feed is not an authoritative, complete employer board.
             Ok(result)
         }
-        SourceKind::RemoteOk => Ok(SourceResult {
-            jobs: parse_remoteok(&fetcher.get_json(REMOTEOK_API).await?),
-            ..SourceResult::default()
-        }),
-        SourceKind::Jobicy => Ok(SourceResult {
-            jobs: parse_jobicy(&fetcher.get_json(JOBICY_API).await?),
-            ..SourceResult::default()
-        }),
+        SourceKind::RemoteOk => {
+            let listing = fetcher.get_json(REMOTEOK_API).await?;
+            let items = listing.as_array().ok_or(FetchError::Decode)?;
+            let jobs = parse_remoteok(&listing);
+            // The first element is a legal notice. Keep the raw count of
+            // actual postings even if individual incomplete entries cannot
+            // be displayed with a valid canonical link and company.
+            let received = items.iter().filter(|item| item.get("id").is_some()).count();
+            if jobs.is_empty() {
+                return Err(FetchError::Decode);
+            }
+            Ok(SourceResult {
+                jobs,
+                fetched: Some(received),
+                ..SourceResult::default()
+            })
+        }
+        SourceKind::Jobicy => jobicy::fetch(fetcher, library, cancel).await,
+        SourceKind::JobTech => jobtech(fetcher, source, cancel).await,
+        SourceKind::Trudvsem => public_jobs::fetch(fetcher, source, cancel).await,
+        SourceKind::Remotive => {
+            let raw = fetcher.get_json(sources::REMOTIVE_API).await?;
+            let items = raw
+                .get("jobs")
+                .and_then(Value::as_array)
+                .ok_or(FetchError::Decode)?;
+            let jobs = items
+                .iter()
+                .filter_map(sources::parse_remotive)
+                .collect::<Vec<_>>();
+            // A full, unfiltered response is authoritative only if its count
+            // and every parsed listing agree. Never mass-close on an empty page.
+            if jobs.is_empty()
+                || jobs.len() != items.len()
+                || advertises_more(&raw)
+                || raw.get("job-count").and_then(Value::as_u64) != Some(items.len() as u64)
+            {
+                return Err(FetchError::Decode);
+            }
+            Ok(SourceResult {
+                jobs,
+                complete: true,
+                ..SourceResult::default()
+            })
+        }
     }
+}
+
+/// JobSearch caps offset at 2,000 and limit at 100. Always refresh the
+/// newest 500, then walk older records using the documented published-before
+/// filter. Never claim completeness from this moving window.
+async fn jobtech(
+    fetcher: &dyn Fetcher,
+    source: &SourceRow,
+    cancel: &AtomicBool,
+) -> Result<SourceResult, FetchError> {
+    let mut result = SourceResult::default();
+    let mut seen = HashSet::new();
+    let mut before: Option<String> = None;
+    let mut oldest: Option<String> = None;
+    for page in 0..20 {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if page == 5 {
+            before = source.cursor.clone().filter(|v| parse_iso8601(v).is_some());
+        }
+        let offset = if before.is_some() {
+            (page - 5) * 100
+        } else {
+            page * 100
+        };
+        let mut url = reqwest::Url::parse(sources::JOBTECH_API).map_err(|_| FetchError::Decode)?;
+        url.query_pairs_mut()
+            .append_pair("limit", "100")
+            .append_pair("offset", &offset.to_string())
+            .append_pair("sort", "pubdate-desc");
+        if let Some(time) = &before {
+            url.query_pairs_mut().append_pair("published-before", time);
+        }
+        let response = fetcher.get_json(url.as_str()).await?;
+        let items = response
+            .get("hits")
+            .and_then(Value::as_array)
+            .ok_or(FetchError::Decode)?;
+        if items.len() > 100 {
+            return Err(FetchError::Decode);
+        }
+        *result.fetched.get_or_insert(0) += items.len();
+        let mut valid = 0;
+        for item in items {
+            if let Some(job) = sources::parse_jobtech(item) {
+                if seen.insert(job.source_job_id.clone()) {
+                    result.jobs.push(job);
+                }
+                valid += 1;
+            }
+        }
+        if !items.is_empty() && valid == 0 {
+            return Err(FetchError::Decode);
+        }
+        if items.len() < 100 {
+            oldest = None;
+            break;
+        }
+        oldest = items
+            .last()
+            .and_then(|v| v.get("publication_date"))
+            .and_then(Value::as_str)
+            .and_then(|v| v.get(..19))
+            .filter(|v| parse_iso8601(v).is_some())
+            .map(str::to_owned);
+    }
+    result.cursor = Some(oldest);
+    Ok(result)
+}
+
+/// A continuation makes a supposedly complete board unsafe for close_missing.
+fn advertises_more(value: &Value) -> bool {
+    value
+        .get("hasMore")
+        .is_some_and(|flag| flag.as_bool() != Some(false))
+        || ["/nextCursor", "/links/next", "/meta/next"]
+            .iter()
+            .any(|path| value.pointer(path).is_some_and(|v| !v.is_null()))
 }
 
 fn board_key(source: &SourceRow) -> String {
@@ -343,46 +548,59 @@ fn board_key(source: &SourceRow) -> String {
     }
 }
 
+#[cfg(test)]
 fn write_result(
     connection: &mut Connection,
     source: &SourceRow,
     result: &SourceResult,
     now: &str,
 ) -> rusqlite::Result<SyncCounts> {
+    write_selected(connection, source, result, now, &AtomicBool::new(false))?
+        .ok_or(rusqlite::Error::InvalidQuery)
+}
+
+fn write_selected(
+    connection: &mut Connection,
+    source: &SourceRow,
+    result: &SourceResult,
+    now: &str,
+    cancel: &AtomicBool,
+) -> rusqlite::Result<Option<SyncCounts>> {
     let transaction = connection.transaction()?;
+    if cancel.load(Ordering::Acquire) || !still_enabled(&transaction, &source.id)? {
+        return Ok(None);
+    }
     let context = IngestContext::new(&transaction, now.to_owned())?;
     let mut counts = SyncCounts::default();
     let mut seen = HashSet::new();
     for job in &result.jobs {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let outcome = upsert_job(&transaction, &context, job)?;
         match outcome {
             UpsertOutcome::Added(_) => counts.added += 1,
             UpsertOutcome::Updated(_) => counts.updated += 1,
+            UpsertOutcome::Skipped if result.complete || source.kind == SourceKind::Jobicy => {
+                // A skipped row invalidates a complete board. Roll back the
+                // entire source rather than falsely closing a valid posting.
+                return Err(rusqlite::Error::InvalidQuery);
+            }
             UpsertOutcome::Unchanged(_) | UpsertOutcome::Skipped => {}
         }
         if let Some(id) = outcome.job_id() {
             seen.insert(id);
         }
     }
-    if !result.confirmed.is_empty() {
-        let mut lookup = transaction
-            .prepare_cached("SELECT id FROM jobs WHERE source = ?1 AND source_job_id = ?2")?;
-        let mut confirm = transaction.prepare_cached(
-            "UPDATE job_meta SET status = 'active', closed_at = NULL, last_seen_at = ?1 WHERE job_id = ?2",
-        )?;
-        for source_job_id in &result.confirmed {
-            if let Some(id) = lookup
-                .query_row(params![source.kind.as_str(), source_job_id], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .optional()?
-            {
-                confirm.execute(params![now, id])?;
-                seen.insert(id);
-            }
-        }
+    if !result.jobicy_status.is_empty() {
+        counts.closed += jobicy::apply_statuses(&transaction, &result.jobicy_status, now)?;
     }
     if result.complete {
+        // Two items can map to one row via either the stable ID or the
+        // original URL. A matching raw count then conceals a missing job.
+        if seen.len() != result.jobs.len() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         counts.closed += close_missing(&transaction, &board_key(source), &seen, now)?;
     }
     transaction.execute(
@@ -400,40 +618,73 @@ fn write_result(
             source.id
         ],
     )?;
+    transaction.execute(
+        "INSERT INTO source_metrics(source_id, last_fetched, coverage, retry_after_at)
+         VALUES (?1, ?2, ?3, NULL)
+         ON CONFLICT(source_id) DO UPDATE SET last_fetched = excluded.last_fetched,
+         coverage = excluded.coverage, retry_after_at = NULL",
+        params![
+            source.id,
+            result.fetched.unwrap_or(result.jobs.len()) as i64,
+            source.kind.coverage()
+        ],
+    )?;
+    if cancel.load(Ordering::Acquire) {
+        return Ok(None);
+    }
     transaction.commit()?;
-    Ok(counts)
+    Ok(Some(counts))
 }
 
-fn record_failure(library: &Path, source: &SourceRow, error: &FetchError) {
-    if let Ok(connection) = open_writable(library) {
-        let _ = connection.execute(
-            "UPDATE sync_sources SET last_attempt_at = ?1, last_error = ?2 WHERE id = ?3",
-            params![now_rfc3339(), error.code(), source.id],
-        );
+fn record_failure(
+    shared: &SyncShared,
+    source: &SourceRow,
+    error: &FetchError,
+) -> rusqlite::Result<()> {
+    let _guard = shared
+        .write_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut connection =
+        open_writable(&shared.library).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let tx = connection.transaction()?;
+    // Last success and counters describe the most recent committed import.
+    // Keep them intact and store the error and cooldown atomically.
+    let changed = tx.execute(
+        "UPDATE sync_sources SET last_attempt_at = ?1, last_error = ?2 WHERE id = ?3",
+        params![now_rfc3339(), error.code(), source.id],
+    )?;
+    if let FetchError::RetryLater(_, seconds) = error {
+        if changed != 0 {
+            let until = now_unix()
+                .saturating_add(i64::try_from(*seconds).unwrap_or(i64::MAX))
+                .min(253402300799);
+            tx.execute(
+                "INSERT INTO source_metrics(source_id, retry_after_at) VALUES (?1, ?2)
+                 ON CONFLICT(source_id) DO UPDATE SET retry_after_at = excluded.retry_after_at",
+                params![source.id, crate::timeutil::unix_to_rfc3339(until)],
+            )?;
+        }
     }
+    tx.commit()
 }
 
 async fn refresh_fx(fetcher: &dyn Fetcher, library: &Path) {
+    // A jobs-only public install must not accidentally contact a currency
+    // provider. Only the older, explicitly seeded build supports its FX feed.
     let stale = {
         let library = library.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            open_writable(&library)
-                .ok()
-                .and_then(|connection| {
-                    connection
-                        .query_row(
-                            "SELECT max(as_of) FROM fx_rates WHERE provider = 'frankfurter'",
-                            [],
-                            |row| row.get::<_, Option<String>>(0),
-                        )
-                        .ok()
-                        .flatten()
-                })
-                .and_then(|as_of| parse_iso8601(&as_of))
-                .is_none_or(|as_of| now_unix() - as_of > DAY_SECONDS)
-        })
-        .await
-        .unwrap_or(true)
+            let Ok(connection) = open_writable(&library) else { return false; };
+            connection.query_row(
+                "SELECT EXISTS (SELECT 1 FROM library_meta WHERE key = 'library_origin' AND value = 'seed'),
+                        max(as_of) FROM fx_rates WHERE provider = 'frankfurter'",
+                [], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?)),
+            ).is_ok_and(|(enabled, latest)| {
+                enabled && latest.as_deref().and_then(parse_iso8601)
+                    .is_none_or(|as_of| now_unix() - as_of > DAY_SECONDS)
+            })
+        }).await.unwrap_or(false)
     };
     if !stale {
         return;
@@ -469,7 +720,7 @@ async fn refresh_fx(fetcher: &dyn Fetcher, library: &Path) {
     .await;
 }
 
-/// Runs one complete sync against `library`. `progress` is called after every source.
+#[cfg(test)]
 pub(crate) async fn run_sync(
     library: PathBuf,
     fetcher: Arc<dyn Fetcher>,
@@ -477,7 +728,28 @@ pub(crate) async fn run_sync(
     cancel: Arc<AtomicBool>,
     progress: Arc<dyn Fn(SyncProgress) + Send + Sync>,
 ) -> Result<SyncRunReport, String> {
+    run_selected(library, fetcher, trigger, cancel, progress, None).await
+}
+
+/// A selected sync can only narrow the user's current opt-in set.
+pub(crate) async fn run_selected(
+    library: PathBuf,
+    fetcher: Arc<dyn Fetcher>,
+    trigger: &str,
+    cancel: Arc<AtomicBool>,
+    progress: Arc<dyn Fn(SyncProgress) + Send + Sync>,
+    source_ids: Option<Vec<String>>,
+) -> Result<SyncRunReport, String> {
+    let selective = source_ids.is_some();
     let started_at = now_rfc3339();
+    let sources = if cancel.load(Ordering::Relaxed) {
+        Vec::new()
+    } else {
+        let library = library.clone();
+        tokio::task::spawn_blocking(move || ready_sources(&library, source_ids.as_deref()))
+            .await
+            .map_err(|_| "worker".to_owned())??
+    };
     let run_id = {
         let library = library.clone();
         let trigger = trigger.to_owned();
@@ -495,14 +767,9 @@ pub(crate) async fn run_sync(
         .map_err(|_| "library".to_owned())?
     };
 
-    refresh_fx(fetcher.as_ref(), &library).await;
-    let sources = {
-        let library = library.clone();
-        tokio::task::spawn_blocking(move || load_sources(&library))
-            .await
-            .map_err(|_| "worker".to_owned())?
-            .map_err(|_| "library".to_owned())?
-    };
+    if !selective && !sources.is_empty() && !cancel.load(Ordering::Relaxed) {
+        refresh_fx(fetcher.as_ref(), &library).await;
+    }
     let total = u32::try_from(sources.len()).unwrap_or(u32::MAX);
     let shared = Arc::new(SyncShared {
         library: library.clone(),
@@ -530,11 +797,29 @@ pub(crate) async fn run_sync(
             if cancel.load(Ordering::Relaxed) {
                 return (source.kind, false);
             }
-            let outcome = fetch_source(fetcher.as_ref(), &shared.library, &source, &cancel).await;
+            #[cfg(test)]
+            let fetching = std::time::Instant::now();
+            let selected = SelectedFetcher {
+                inner: fetcher.as_ref(),
+                library: &shared.library,
+                id: &source.id,
+                cancel: &cancel,
+            };
+            let outcome = fetch_source(&selected, &shared.library, &source, &cancel).await;
+            #[cfg(test)]
+            if std::env::var("GMJ_TEST_PUBLIC_CYCLE").as_deref() == Ok(source.kind.as_str()) {
+                eprintln!("fetch_map_us={}", fetching.elapsed().as_micros());
+            }
+            // A cancellation may race the response. Discard the listings
+            // but retain a server-specified retry deadline, even on cancel.
+            if cancel.load(Ordering::Acquire) && outcome.is_ok() {
+                return (source.kind, false);
+            }
             let ok = match outcome {
                 Ok(result) => {
                     let shared_write = shared.clone();
                     let source_write = source.clone();
+                    let cancel_write = cancel.clone();
                     let written = tokio::task::spawn_blocking(move || {
                         let _guard = shared_write
                             .write_lock
@@ -542,11 +827,27 @@ pub(crate) async fn run_sync(
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let mut connection = open_writable(&shared_write.library)
                             .map_err(|_| rusqlite::Error::InvalidQuery)?;
-                        write_result(&mut connection, &source_write, &result, &now_rfc3339())
+                        #[cfg(test)]
+                        let writing = std::time::Instant::now();
+                        let counts = write_selected(
+                            &mut connection,
+                            &source_write,
+                            &result,
+                            &now_rfc3339(),
+                            &cancel_write,
+                        );
+                        #[cfg(test)]
+                        if std::env::var("GMJ_TEST_PUBLIC_CYCLE").as_deref()
+                            == Ok(source_write.kind.as_str())
+                        {
+                            eprintln!("transaction_us={}", writing.elapsed().as_micros());
+                        }
+                        counts
                     })
                     .await;
                     match written {
-                        Ok(Ok(counts)) => {
+                        Ok(Ok(None)) => false,
+                        Ok(Ok(Some(counts))) => {
                             let mut total_counts = shared
                                 .counts
                                 .lock()
@@ -557,16 +858,22 @@ pub(crate) async fn run_sync(
                             true
                         }
                         _ => {
-                            record_failure(&shared.library, &source, &FetchError::Decode);
+                            let failed = source.clone();
+                            let writer = shared.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                record_failure(&writer, &failed, &FetchError::Decode)
+                            })
+                            .await;
                             false
                         }
                     }
                 }
+                Err(FetchError::Disabled) => false,
                 Err(error) => {
-                    let library = shared.library.clone();
+                    let writer = shared.clone();
                     let failed = source.clone();
                     let _ = tokio::task::spawn_blocking(move || {
-                        record_failure(&library, &failed, &error)
+                        record_failure(&writer, &failed, &error)
                     })
                     .await;
                     false
@@ -617,7 +924,7 @@ pub(crate) async fn run_sync(
         .clone();
     let status = if cancelled {
         "cancelled"
-    } else if sources_ok == 0 && sources_failed > 0 {
+    } else if sources_ok == 0 {
         "failed"
     } else if sources_failed > 0 {
         "partial"
@@ -632,7 +939,8 @@ pub(crate) async fn run_sync(
         let finished_at = finished_at.clone();
         tokio::task::spawn_blocking(move || -> rusqlite::Result<SyncRunReport> {
             let _guard = shared.write_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let connection = open_writable(&library).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let mut database = open_writable(&library).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let connection = database.transaction()?;
             let lifecycle_closed = apply_lifecycle(&connection, now_unix(), &confirmed_feeds)?;
             library::repair_closed_primaries(&connection)?;
             bump_revision(&connection)?;
@@ -652,6 +960,7 @@ pub(crate) async fn run_sync(
                 ],
             )?;
             let visible_jobs = visible_job_count(&connection).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            connection.commit()?;
             Ok(SyncRunReport {
                 run_id,
                 status: status.to_owned(),
@@ -689,7 +998,7 @@ mod tests {
         let connection = Connection::open(&path).expect("open");
         // Keep the test focused on a few sources.
         connection
-            .execute("UPDATE sync_sources SET enabled = 0 WHERE id NOT IN ('greenhouse:acme', 'himalayas', 'lever:beta')", [])
+            .execute("UPDATE sync_sources SET enabled = id IN ('greenhouse:acme', 'himalayas', 'lever:beta')", [])
             .expect("disable");
         (directory, path)
     }
@@ -699,17 +1008,11 @@ mod tests {
         let (_directory, path) = library();
         let fetcher = FakeFetcher::default()
             .route(
-                "https://boards-api.greenhouse.io/v1/boards/acme/jobs",
+                "https://boards-api.greenhouse.io/v1/boards/acme/jobs?content=true",
                 Ok(json!({"jobs": [
-                    {"id": 1, "title": "Senior Python Engineer", "absolute_url": "https://job-boards.greenhouse.io/acme/jobs/1", "location": {"name": "US"}},
-                    {"id": 7, "title": "Rust Engineer", "absolute_url": "https://job-boards.greenhouse.io/acme/jobs/7", "location": {"name": "Berlin, Germany"}}
+                    {"id": 1, "title": "Senior Python Engineer", "absolute_url": "https://job-boards.greenhouse.io/acme/jobs/1", "location": {"name": "US"}, "content": "Updated Python description"},
+                    {"id": 7, "title": "Rust Engineer", "absolute_url": "https://job-boards.greenhouse.io/acme/jobs/7", "location": {"name": "Berlin, Germany"}, "content": "&lt;p&gt;Rust and Kafka&lt;/p&gt;", "first_published": "2026-12-09T10:00:00Z"}
                 ]})),
-            )
-            .route(
-                "https://boards-api.greenhouse.io/v1/boards/acme/jobs/7",
-                Ok(json!({"id": 7, "title": "Rust Engineer", "absolute_url": "https://job-boards.greenhouse.io/acme/jobs/7",
-                          "location": {"name": "Berlin, Germany"}, "company_name": "Acme", "content": "&lt;p&gt;Rust and Kafka&lt;/p&gt;",
-                          "first_published": "2026-12-09T10:00:00Z"})),
             )
             .route(
                 "https://himalayas.app/jobs/api?limit=20",
@@ -736,15 +1039,16 @@ mod tests {
         // FX refresh is best-effort and never fails a run.
         assert_eq!(report.status, "completed", "{report:?}");
         assert_eq!(report.counts.added, 2);
-        // The Lever posting disappeared and the July Himalayas posting outlived its 60 days.
-        assert_eq!(report.counts.closed, 2);
+        // Only a complete board can prove absence; the July feed row stays stale.
+        assert_eq!(report.counts.closed, 1);
+        assert_eq!(report.counts.updated, 1);
         assert_eq!(report.sources_ok, 3);
         assert!(
             !fetcher
                 .requested()
                 .iter()
                 .any(|url| url.ends_with("/jobs/1")),
-            "known jobs are not refetched"
+            "known jobs update via the full listing, not per-job requests"
         );
 
         let connection = Connection::open(&path).expect("open");

@@ -84,7 +84,8 @@ pub(crate) struct MatchComponents {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct MatchBreakdown {
-    pub(crate) score: u8,
+    /// None means no comparable factors. A measured mismatch can be Some(0).
+    pub(crate) score: Option<u8>,
     pub(crate) components: MatchComponents,
     pub(crate) strengths: Vec<MatchReason>,
     pub(crate) gaps: Vec<MatchReason>,
@@ -165,7 +166,19 @@ pub(crate) fn compute_match(
     let skills = score_skills(profile, job, &alignment);
     let role = score_role(profile, job)?;
     let seniority = score_seniority(profile, job);
-    let location = score_location(profile, job);
+    let mut location_info = geo::parse_location(&job.location_text);
+    if let Some(country) = job
+        .country
+        .as_deref()
+        .filter(|country| !country.trim().is_empty())
+    {
+        location_info.country = Some(
+            geo::country_from_name(country)
+                .unwrap_or(country)
+                .to_owned(),
+        );
+    }
+    let location = score_location(profile, job, &location_info);
     let salary = score_salary(profile, job);
     let components = MatchComponents {
         skills: skills.as_ref().map(|component| component.score),
@@ -193,17 +206,23 @@ pub(crate) fn compute_match(
                 .map(|component| u32::from(component.score) * *weight)
         })
         .sum::<u32>();
-    let normalized_score = (weighted_score + total_weight / 2)
+    let score = (weighted_score + total_weight / 2)
         .checked_div(total_weight)
-        .unwrap_or(0);
-    let score = u8::try_from(normalized_score).map_err(|_| IpcError::Internal)?;
+        .map(u8::try_from)
+        .transpose()
+        .map_err(|_| IpcError::Internal)?;
     let mut strengths = Vec::new();
     let mut gaps = Vec::new();
     for (component, _) in scored {
         let Some(component) = component else {
             continue;
         };
-        if component.score >= 70 {
+        // Being close to a minimum is not the same as meeting it.
+        let threshold = match component.strength.component {
+            MatchComponentName::Salary | MatchComponentName::Seniority => 100,
+            _ => 70,
+        };
+        if component.score >= threshold {
             strengths.push(component.strength);
         } else {
             gaps.push(component.gap);
@@ -229,7 +248,7 @@ pub(crate) fn compute_match(
         components,
         strengths,
         gaps,
-        constraints: constraints(profile, job, &alignment),
+        constraints: constraints(profile, job, &alignment, &location_info),
         skills: alignment,
         confidence,
     })
@@ -252,12 +271,18 @@ pub(crate) fn align_skills(profile: &UserProfile, job: &JobDetail) -> SkillAlign
         .skills
         .iter()
         .map(|skill| canonical(skill))
+        .filter(|skill| !skill.is_empty())
         .collect::<BTreeSet<_>>();
     let mut alignment = SkillAlignment::default();
+    // An unfilled profile is not a list of missing skills. The vacancy still
+    // provides its own skills independently of any personal assessment.
+    if owned.is_empty() {
+        return alignment;
+    }
     let mut seen = BTreeSet::new();
     for skill in &job.skills {
         let display = taxonomy().canonical_name(skill);
-        if !seen.insert(normalize(&display)) {
+        if display.trim().is_empty() || !seen.insert(normalize(&display)) {
             continue;
         }
         let has = owned.contains(&normalize(&display));
@@ -287,6 +312,7 @@ fn constraints(
     profile: &UserProfile,
     job: &JobDetail,
     alignment: &SkillAlignment,
+    location: &geo::ParsedLocation,
 ) -> Vec<MatchConstraint> {
     let mut found = Vec::new();
     let mut push = |kind, severity, values: Vec<String>| {
@@ -327,13 +353,11 @@ fn constraints(
         }
     }
     let profile_country = profile.country.as_deref().and_then(geo::country_from_name);
-    let job_country = job
-        .country
-        .clone()
-        .or_else(|| geo::parse_location(&job.location_text).country);
-    if let (Some(mine), Some(theirs)) = (profile_country, job_country) {
+    if let (Some(mine), Some(theirs)) = (profile_country, location.country.clone()) {
         if mine != theirs {
-            if job.remote_mode == Some(RemoteMode::Remote) {
+            if job.remote_mode == Some(RemoteMode::Remote)
+                || (job.remote_mode.is_none() && location.remote)
+            {
                 push(
                     ConstraintKind::RemoteRegion,
                     ConstraintSeverity::Warning,
@@ -348,7 +372,7 @@ fn constraints(
             }
         }
     }
-    match (profile.salary_min_usd_year, job.salary_usd_year) {
+    match (profile.salary_min_usd_year, listed_salary(job)) {
         (Some(expected), Some(actual)) if actual < expected => push(
             ConstraintKind::Salary,
             if actual < expected * 0.8 {
@@ -381,7 +405,7 @@ fn constraints(
             push(
                 ConstraintKind::Experience,
                 ConstraintSeverity::Warning,
-                vec![format!("{years:.0}"), format!("{expected:.0}")],
+                vec![years.to_string(), expected.to_string()],
             );
         }
     }
@@ -404,6 +428,8 @@ fn constraints(
         }
     }
     found.sort_by_key(|constraint| constraint.severity);
+    // The desktop IPC schema allows at most 20 constraints per job.
+    found.truncate(20);
     found
 }
 
@@ -462,7 +488,7 @@ fn score_role(profile: &UserProfile, job: &JobDetail) -> Result<Option<ScoredCom
         return Ok(None);
     }
     let mut best_score = 0;
-    let mut best_role = profile.preferred_roles[0].clone();
+    let mut best_role = None;
     for preferred_role in &profile.preferred_roles {
         let role = filtered_role_concepts(preferred_role)?;
         if role.is_empty() {
@@ -470,11 +496,14 @@ fn score_role(profile: &UserProfile, job: &JobDetail) -> Result<Option<ScoredCom
         }
         let overlap = role.intersection(&title).count();
         let current = percentage(overlap, role.len());
-        if current > best_score {
+        if best_role.is_none() || current > best_score {
             best_score = current;
-            best_role = preferred_role.clone();
+            best_role = Some(preferred_role.clone());
         }
     }
+    let Some(best_role) = best_role else {
+        return Ok(None);
+    };
     Ok(Some(ScoredComponent {
         score: best_score,
         strength: reason(
@@ -516,35 +545,42 @@ fn score_seniority(profile: &UserProfile, job: &JobDetail) -> Option<ScoredCompo
     })
 }
 
-fn score_location(profile: &UserProfile, job: &JobDetail) -> Option<ScoredComponent> {
+fn score_location(
+    profile: &UserProfile,
+    job: &JobDetail,
+    location: &geo::ParsedLocation,
+) -> Option<ScoredComponent> {
     let mode_score = if profile.remote_modes.is_empty() {
         None
     } else {
         job.remote_mode
             .map(|mode| u8::from(profile.remote_modes.contains(&mode)) * 100)
     };
-    let profile_locations = [profile.city.as_deref(), profile.country.as_deref()]
-        .into_iter()
-        .flatten()
-        .map(normalize)
-        .filter(|value| !value.is_empty())
-        .collect::<Vec<_>>();
-    let normalized_job_location = normalize(&job.location_text);
-    let profile_country = profile.country.as_deref().and_then(geo::country_from_name);
-    let geography_score =
-        if let (Some(mine), Some(theirs)) = (profile_country, job.country.as_deref()) {
-            Some(u8::from(mine == theirs) * 100)
-        } else if profile_locations.is_empty() || normalized_job_location.is_empty() {
-            None
+    let country_match = profile
+        .country
+        .as_deref()
+        .and_then(geo::country_from_name)
+        .zip(location.country.as_deref())
+        .map(|(mine, theirs)| mine == theirs);
+    let city_match = profile
+        .city
+        .as_deref()
+        .zip(location.city.as_deref())
+        .map(|(mine, theirs)| normalize(mine) == normalize(theirs));
+    // "US" must not match "Russia", nor "York" match "New York".
+    // A generic region without a recognizable city/country is unknown.
+    let geography_score = if country_match == Some(false) {
+        Some(0)
+    } else {
+        // A country- or state-level posting does not establish that a
+        // particular city the candidate listed is eligible.
+        let agreed = if profile.city.is_some() {
+            city_match
         } else {
-            Some(
-                u8::from(
-                    profile_locations
-                        .iter()
-                        .any(|location| normalized_job_location.contains(location)),
-                ) * 100,
-            )
+            country_match
         };
+        agreed.map(|matches| u8::from(matches) * 100)
+    };
     let score = if job.remote_mode == Some(RemoteMode::Remote) && mode_score == Some(100) {
         100
     } else {
@@ -572,13 +608,21 @@ fn score_location(profile: &UserProfile, job: &JobDetail) -> Option<ScoredCompon
     })
 }
 
+/// The catalog may include an annual estimate without a disclosed amount.
+/// Do not compare such estimates to a user's minimum as if they were offers.
+fn listed_salary(job: &JobDetail) -> Option<f64> {
+    job.salary_min.or(job.salary_max)?;
+    job.salary_usd_year
+        .filter(|value| value.is_finite() && *value > 0.0)
+}
+
 fn score_salary(profile: &UserProfile, job: &JobDetail) -> Option<ScoredComponent> {
     let expected = profile.salary_min_usd_year?;
-    let actual = job.salary_usd_year?;
+    let actual = listed_salary(job)?;
     let score = if expected <= 0.0 || actual >= expected {
         100
     } else {
-        (actual / expected * 100.0).round().clamp(0.0, 100.0) as u8
+        (actual / expected * 100.0).round().clamp(0.0, 99.0) as u8
     };
     let values = vec![format!("{actual:.0}"), format!("{expected:.0}")];
     Some(ScoredComponent {
@@ -598,9 +642,7 @@ fn score_salary(profile: &UserProfile, job: &JobDetail) -> Option<ScoredComponen
 
 fn filtered_role_concepts(value: &str) -> Result<BTreeSet<String>, IpcError> {
     let mut concepts = canonical_role_concepts(value)?;
-    if concepts.len() > 1 {
-        concepts.retain(|concept| !is_seniority_concept(concept));
-    }
+    concepts.retain(|concept| !is_seniority_concept(concept));
     Ok(concepts.into_iter().collect())
 }
 
@@ -729,9 +771,89 @@ mod tests {
     }
 
     #[test]
+    fn near_minimum_stays_a_gap_and_undisclosed_estimates_are_excluded() {
+        let mut job = job();
+        job.salary_usd_year = Some(99_999.0);
+        job.salary_min = job.salary_usd_year;
+        job.salary_max = None;
+        let result = compute_match(&profile(), &job).expect("match");
+        assert_eq!(result.components.salary, Some(99));
+        assert!(result
+            .gaps
+            .iter()
+            .any(|gap| gap.code == super::MatchReasonCode::SalaryBelow));
+        assert!(!result
+            .strengths
+            .iter()
+            .any(|s| s.code == super::MatchReasonCode::SalaryMeets));
+        job.salary_min = None;
+        let result = compute_match(&profile(), &job).expect("match");
+        assert_eq!(result.components.salary, None);
+        assert!(result
+            .constraints
+            .iter()
+            .any(|c| c.kind == super::ConstraintKind::SalaryUnknown));
+    }
+
+    #[test]
+    fn country_codes_and_cities_are_not_substring_matches() {
+        let mut profile = profile();
+        profile.country = Some("US".to_owned());
+        profile.city = None;
+        profile.remote_modes.clear();
+        let mut job = job();
+        job.remote_mode = Some(RemoteMode::Onsite);
+        job.location_text = "Moscow, Russia".to_owned();
+        assert_eq!(
+            compute_match(&profile, &job)
+                .expect("match")
+                .components
+                .location,
+            Some(0)
+        );
+        job.location_text = "New York, United States".to_owned();
+        assert_eq!(
+            compute_match(&profile, &job)
+                .expect("match")
+                .components
+                .location,
+            Some(100)
+        );
+        profile.city = Some("York".to_owned());
+        assert_eq!(
+            compute_match(&profile, &job)
+                .expect("match")
+                .components
+                .location,
+            None
+        );
+        job.location_text = "New York City, United States".to_owned();
+        assert_eq!(
+            compute_match(&profile, &job)
+                .expect("match")
+                .components
+                .location,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn a_level_only_is_not_a_role_and_fractional_experience_is_preserved() {
+        let mut profile = profile();
+        profile.years_experience = Some(2.5);
+        profile.preferred_roles = vec!["Senior".to_owned()];
+        let result = compute_match(&profile, &job()).expect("match");
+        assert_eq!(result.components.role, None);
+        assert!(result.constraints.iter().any(|constraint| {
+            constraint.kind == super::ConstraintKind::Experience
+                && constraint.values == ["2.5", "5"]
+        }));
+    }
+
+    #[test]
     fn full_overlap_scores_one_hundred_for_all_components() {
         let breakdown = compute_match(&profile(), &job()).expect("match should compute");
-        assert_eq!(breakdown.score, 100);
+        assert_eq!(breakdown.score, Some(100));
         assert_eq!(breakdown.components.skills, Some(100));
         assert_eq!(breakdown.components.role, Some(100));
         assert_eq!(breakdown.components.seniority, Some(100));
@@ -748,14 +870,14 @@ mod tests {
         job.location_text.clear();
         job.salary_usd_year = None;
         let breakdown = compute_match(&profile(), &job).expect("match should compute");
-        assert_eq!(breakdown.score, 100);
+        assert_eq!(breakdown.score, Some(100));
         assert_eq!(breakdown.components.seniority, None);
         assert_eq!(breakdown.components.location, None);
         assert_eq!(breakdown.components.salary, None);
     }
 
     #[test]
-    fn profile_without_match_preferences_returns_an_empty_zero_breakdown() {
+    fn profile_without_match_preferences_returns_no_score_or_skill_diagnosis() {
         let mut profile = profile();
         profile.preferred_roles.clear();
         profile.skills.clear();
@@ -766,7 +888,12 @@ mod tests {
         profile.salary_min_usd_year = None;
 
         let breakdown = compute_match(&profile, &job()).expect("empty match should compute");
-        assert_eq!(breakdown.score, 0);
+        assert_eq!(breakdown.score, None);
+        assert_eq!(breakdown.skills, super::SkillAlignment::default());
+        assert_eq!(
+            serde_json::to_value(&breakdown).expect("IPC")["score"],
+            serde_json::Value::Null
+        );
         assert_eq!(
             breakdown.components,
             super::MatchComponents {
@@ -782,6 +909,32 @@ mod tests {
     }
 
     #[test]
+    fn sparse_listing_preserves_constraints_and_a_measured_zero_is_not_unknown() {
+        let mut job = job();
+        job.title = "Senior".to_owned();
+        job.skills.clear();
+        job.seniority = None;
+        job.remote_mode = None;
+        job.location_text.clear();
+        job.salary_usd_year = None;
+        let unknown = compute_match(&profile(), &job).expect("incomplete listing");
+        assert_eq!(unknown.score, None);
+        assert!(unknown.gaps.is_empty());
+        assert!(unknown
+            .constraints
+            .iter()
+            .any(|item| item.kind == super::ConstraintKind::SalaryUnknown));
+
+        job.skills.push("Python".to_owned());
+        let zero = compute_match(&profile(), &job).expect("no skills in common");
+        assert_eq!(zero.components.skills, Some(0));
+        assert_eq!(zero.score, Some(0));
+        assert_eq!(zero.skills.missing, ["Python"]);
+        assert_eq!(zero.gaps.len(), 1);
+        assert_eq!(serde_json::to_value(&zero).expect("IPC")["score"], 0);
+    }
+
+    #[test]
     fn conflicts_produce_bounded_deterministic_gaps() {
         let mut job = job();
         job.skills = vec!["Python".to_owned()];
@@ -793,7 +946,7 @@ mod tests {
         let first = compute_match(&profile(), &job).expect("match should compute");
         let second = compute_match(&profile(), &job).expect("match should repeat");
         assert_eq!(first, second);
-        assert!(first.score <= 100);
+        assert!(first.score.is_some_and(|score| score <= 100));
         assert_eq!(first.components.skills, Some(0));
         assert_eq!(first.components.seniority, Some(0));
         assert_eq!(first.components.location, Some(0));

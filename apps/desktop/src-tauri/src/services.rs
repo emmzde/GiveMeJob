@@ -24,7 +24,7 @@ use crate::{
         dto::{JobId, SearchQuery},
         get_job_detail, search_catalog,
     },
-    sync::{http::HttpFetcher, run_sync, SyncCounts, SyncProgress, SyncRunReport},
+    sync::{http::HttpFetcher, run_selected, SyncCounts, SyncProgress, SyncRunReport},
     timeutil::{now_rfc3339, now_unix, parse_iso8601},
     updates::{self, UpdateInfo},
     user::UserStore,
@@ -42,6 +42,9 @@ pub(crate) struct AppSettings {
     pub(crate) onboarding_completed: bool,
     pub(crate) sync_auto: bool,
     pub(crate) sync_interval_hours: u32,
+    // Older profiles use whole hours only. A selected short interval
+    // overrides, rather than rounds or overwrites, the previous hour choice.
+    pub(crate) sync_interval_minutes: Option<u32>,
     pub(crate) notify_new_matches: bool,
     pub(crate) notify_reminders: bool,
     pub(crate) check_updates: bool,
@@ -54,6 +57,7 @@ impl Default for AppSettings {
             onboarding_completed: false,
             sync_auto: false,
             sync_interval_hours: 6,
+            sync_interval_minutes: None,
             notify_new_matches: true,
             notify_reminders: true,
             check_updates: false,
@@ -63,8 +67,15 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    fn interval_minutes(&self) -> u32 {
+        self.sync_interval_minutes
+            .unwrap_or_else(|| self.sync_interval_hours.saturating_mul(60))
+    }
+
     fn validate(&self) -> Result<(), IpcError> {
-        if [3, 6, 12, 24, 48].contains(&self.sync_interval_hours) {
+        if [1, 3, 6, 12, 24, 48].contains(&self.sync_interval_hours)
+            && matches!(self.sync_interval_minutes, None | Some(15 | 30))
+        {
             Ok(())
         } else {
             Err(IpcError::InvalidQuery)
@@ -72,13 +83,26 @@ impl AppSettings {
     }
 }
 
+pub(crate) fn read_settings(store: &UserStore) -> Result<AppSettings, IpcError> {
+    let Some(value) = store.get_setting(SETTINGS_KEY)? else {
+        return Ok(AppSettings::default());
+    };
+    let settings: AppSettings =
+        serde_json::from_value(value).map_err(|_| IpcError::UserDataUnavailable)?;
+    settings
+        .validate()
+        .map_err(|_| IpcError::UserDataUnavailable)?;
+    Ok(settings)
+}
+
 pub(crate) fn load_settings(store: &UserStore) -> AppSettings {
-    store
-        .get_setting(SETTINGS_KEY)
-        .ok()
-        .flatten()
-        .and_then(|value| serde_json::from_value(value).ok())
-        .unwrap_or_default()
+    // A missing/locked profile must not opt anyone into network or maintenance.
+    read_settings(store).unwrap_or_else(|_| AppSettings {
+        auto_backup: false,
+        notify_reminders: false,
+        notify_new_matches: false,
+        ..AppSettings::default()
+    })
 }
 
 pub(crate) fn save_settings(
@@ -131,6 +155,7 @@ struct ServicesInner {
     last_update_check: Mutex<Option<Instant>>,
     notified_update: Mutex<Option<String>>,
     last_failure: Mutex<Option<String>>,
+    last_age_check: Mutex<Option<Instant>>,
 }
 
 #[derive(Clone)]
@@ -152,6 +177,7 @@ impl Services {
                 last_update_check: Mutex::new(None),
                 notified_update: Mutex::new(None),
                 last_failure: Mutex::new(None),
+                last_age_check: Mutex::new(None),
             }),
         }
     }
@@ -256,18 +282,38 @@ impl Services {
                 let _ = self.inner.app.emit("reminders://due", &reminder);
             }
         }
+        let age_due = self
+            .inner
+            .last_age_check
+            .lock()
+            .map(|last| last.is_none_or(|time| time.elapsed() >= Duration::from_secs(15 * 60)))
+            .unwrap_or(false);
+        if age_due && !self.inner.running.load(Ordering::Acquire) {
+            if let Ok(path) = self.library_path() {
+                if let Ok(Ok(changes)) =
+                    tauri::async_runtime::spawn_blocking(move || crate::library::age_offline(&path))
+                        .await
+                {
+                    if let Ok(mut last) = self.inner.last_age_check.lock() {
+                        *last = Some(Instant::now());
+                    }
+                    if let Some(count) = changes {
+                        self.inner.catalog.set_visible_jobs(count);
+                        let _ = self.inner.app.emit("library://changed", ());
+                    }
+                }
+            }
+        }
         if settings.sync_auto
             && settings.onboarding_completed
             && !self.inner.running.load(Ordering::Acquire)
         {
             let status = self.status();
             let due = status
-                .last_success_at
+                .next_auto_at
                 .as_deref()
                 .and_then(parse_iso8601)
-                .is_none_or(|last| {
-                    now_unix() - last >= i64::from(settings.sync_interval_hours) * 3600
-                });
+                .is_some_and(|next| now_unix() >= next);
             if due {
                 let _ = self.sync_now("auto").await;
             }
@@ -376,22 +422,31 @@ impl Services {
             .flatten();
         status.last_success_at = connection
             .query_row(
-                "SELECT max(finished_at) FROM sync_runs WHERE status IN ('completed', 'partial')",
+                "SELECT max(finished_at) FROM sync_runs WHERE sources_ok > 0 AND status IN ('completed', 'partial')",
                 [],
                 |row| row.get::<_, Option<String>>(0),
             )
             .ok()
             .flatten();
         status.visible_jobs = visible_job_count(&connection).unwrap_or(0);
-        if settings.sync_auto {
-            status.next_auto_at = Some(
-                match status.last_success_at.as_deref().and_then(parse_iso8601) {
-                    Some(last) => crate::timeutil::unix_to_rfc3339(
-                        last + i64::from(settings.sync_interval_hours) * 3600,
-                    ),
-                    None => now_rfc3339(),
-                },
-            );
+        if settings.sync_auto && settings.onboarding_completed {
+            // Include failed and interrupted runs: a provider outage must not
+            // turn a 6-hour schedule into a request every scheduler tick.
+            let last = connection
+                .query_row(
+                    "SELECT max(coalesce(finished_at, started_at)) FROM sync_runs",
+                    [],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .ok()
+                .flatten();
+            if let Ok(Some(earliest)) = crate::sync::earliest_source(&connection) {
+                status.next_auto_at = Some(crate::timeutil::unix_to_rfc3339(next_auto_sync(
+                    last.as_deref().and_then(parse_iso8601),
+                    settings.interval_minutes(),
+                    now_unix().max(earliest),
+                )));
+            }
         }
         status
     }
@@ -424,11 +479,15 @@ impl Services {
         true
     }
 
-    async fn run_claimed(&self, trigger: &str) -> Result<SyncRunReport, IpcError> {
-        let result = self.run_sync_inner(trigger).await;
+    async fn run_claimed(
+        &self,
+        trigger: &str,
+        source_ids: Option<Vec<String>>,
+    ) -> Result<SyncRunReport, IpcError> {
+        let result = self.run_sync_inner(trigger, source_ids).await;
         if let Err(error) = &result {
             if let Ok(mut failure) = self.inner.last_failure.lock() {
-                *failure = Some(format!("{error:?}"));
+                failure.get_or_insert_with(|| format!("{error:?}"));
             }
         }
         self.inner.running.store(false, Ordering::Release);
@@ -444,7 +503,7 @@ impl Services {
         if !self.claim() {
             return Err(IpcError::CatalogBusy);
         }
-        self.run_claimed(trigger).await
+        self.run_claimed(trigger, None).await
     }
 
     /// Starts a sync in the background; returns false when one is already running.
@@ -454,12 +513,48 @@ impl Services {
         }
         let services = self.clone();
         tauri::async_runtime::spawn(async move {
-            let _ = services.run_claimed(trigger).await;
+            let _ = services.run_claimed(trigger, None).await;
         });
         true
     }
 
-    async fn run_sync_inner(&self, trigger: &str) -> Result<SyncRunReport, IpcError> {
+    pub(crate) fn start_selected_sync(&self, source_ids: Vec<String>) -> Result<bool, IpcError> {
+        if source_ids.is_empty()
+            || source_ids.len() > 128
+            || source_ids.iter().any(|id| id.is_empty() || id.len() > 128)
+        {
+            return Err(IpcError::InvalidQuery);
+        }
+        let connection = readonly_connection(&self.library_path()?)?;
+        let mut unique = std::collections::HashSet::new();
+        for id in &source_ids {
+            if !unique.insert(id)
+                || !connection
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sync_sources WHERE id = ?1 AND enabled = 1)",
+                        [id],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(|_| IpcError::Internal)?
+            {
+                return Err(IpcError::InvalidQuery);
+            }
+        }
+        if !self.claim() {
+            return Ok(false);
+        }
+        let services = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = services.run_claimed("manual", Some(source_ids)).await;
+        });
+        Ok(true)
+    }
+
+    async fn run_sync_inner(
+        &self,
+        trigger: &str,
+        source_ids: Option<Vec<String>>,
+    ) -> Result<SyncRunReport, IpcError> {
         let library = self.library_path()?;
         let fetcher = Arc::new(HttpFetcher::new().map_err(|_| IpcError::Internal)?);
         let services = self.clone();
@@ -469,21 +564,32 @@ impl Services {
             }
             let _ = services.inner.app.emit("sync://progress", &event);
         });
-        let report = run_sync(
+        let report = run_selected(
             library.clone(),
             fetcher,
             trigger,
             self.inner.cancel.clone(),
             progress,
+            source_ids,
         )
         .await
-        .map_err(|_| IpcError::Internal)?;
+        .map_err(|reason| {
+            if let Ok(mut failure) = self.inner.last_failure.lock() {
+                *failure = Some(reason);
+            }
+            IpcError::Internal
+        })?;
         self.inner.catalog.set_visible_jobs(report.visible_jobs);
         let services = self.clone();
         let alerts = tauri::async_runtime::spawn_blocking(move || services.evaluate_alerts())
             .await
             .map_err(|_| IpcError::Internal)?
-            .unwrap_or_default();
+            .unwrap_or_else(|_| {
+                if let Ok(mut failure) = self.inner.last_failure.lock() {
+                    *failure = Some("alerts_failed".to_owned());
+                }
+                Vec::new()
+            });
         let settings = load_settings(&self.inner.user);
         if settings.notify_new_matches && !alerts.is_empty() {
             let total = alerts.iter().map(|(_, count)| *count).sum::<usize>();
@@ -506,29 +612,7 @@ impl Services {
     pub(crate) fn evaluate_alerts(&self) -> Result<Vec<(String, usize)>, IpcError> {
         let user = self.inner.user.connection()?;
         let library = readonly_connection(&self.library_path()?)?;
-        let checked_at = now_rfc3339();
-        let mut results = Vec::new();
-        for saved in workspace::list_saved_searches(&user)?
-            .into_iter()
-            .filter(|search| search.notify)
-        {
-            let query = SearchQuery {
-                first_seen_after: Some(saved.last_checked_at.clone()),
-                cursor: None,
-                limit: 50,
-                ..saved.query.clone()
-            };
-            let page = search_catalog(&library, &query, crate::library::LIBRARY_CATALOG_VERSION)?;
-            let ids = page
-                .items
-                .iter()
-                .filter_map(|item| item.id.as_i64().ok())
-                .collect::<Vec<_>>();
-            let inserted = workspace::record_alerts(&user, &saved.id, &ids, &checked_at)?;
-            if inserted > 0 {
-                results.push((saved.name.clone(), inserted));
-            }
-        }
+        let results = evaluate_saved_searches(&user, &library)?;
         if !results.is_empty() {
             let _ = self
                 .inner
@@ -544,24 +628,42 @@ impl Services {
 
     pub(crate) fn sources(&self) -> Result<Vec<SourceInfo>, IpcError> {
         let connection = readonly_connection(&self.library_path()?)?;
+        Self::source_info(&connection)
+    }
+
+    pub(crate) fn source_info(
+        connection: &rusqlite::Connection,
+    ) -> Result<Vec<SourceInfo>, IpcError> {
         let mut statement = connection
             .prepare(
                 "SELECT source.id, source.kind, source.board, source.label, source.enabled, source.origin,
                         source.last_success_at, source.last_error, source.last_added, source.last_closed,
-                        COALESCE(listings.open_jobs, 0)
+                        COALESCE(listings.active_jobs, 0), source.last_attempt_at,
+                        COALESCE(listings.stale_jobs, 0), source.last_updated, m.last_fetched,
+                        m.coverage, m.retry_after_at
                  FROM sync_sources AS source
+                 LEFT JOIN source_metrics AS m ON m.source_id = source.id
                  LEFT JOIN (
-                     SELECT board_key, count(*) AS open_jobs FROM job_meta
-                     WHERE status <> 'closed' AND duplicate_of IS NULL GROUP BY board_key
+                     SELECT board_key, sum(status = 'active') AS active_jobs, sum(status = 'stale') AS stale_jobs
+                     FROM job_meta WHERE status <> 'closed' AND duplicate_of IS NULL GROUP BY board_key
                  ) AS listings ON listings.board_key = source.id
                  ORDER BY CASE source.origin WHEN 'builtin' THEN 0 WHEN 'user' THEN 1 ELSE 2 END, source.kind, source.label COLLATE NOCASE",
             )
             .map_err(|_| IpcError::Internal)?;
         let rows = statement
             .query_map([], |row| {
+                let kind: String = row.get(1)?;
+                let last_attempt_at: Option<String> = row.get(11)?;
+                let retry_after: Option<String> = row.get(16)?;
+                let eligible = crate::sync::eligible_at(
+                    &kind,
+                    last_attempt_at.as_deref(),
+                    retry_after.as_deref(),
+                );
+                let active_jobs = u64::try_from(row.get::<_, i64>(10)?).unwrap_or(0);
                 Ok(SourceInfo {
                     id: row.get(0)?,
-                    kind: row.get(1)?,
+                    kind,
                     board: row.get(2)?,
                     label: row.get(3)?,
                     enabled: row.get::<_, i64>(4)? == 1,
@@ -570,7 +672,17 @@ impl Services {
                     last_error: row.get(7)?,
                     last_added: u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
                     last_closed: u64::try_from(row.get::<_, i64>(9)?).unwrap_or(0),
-                    open_jobs: u64::try_from(row.get::<_, i64>(10)?).unwrap_or(0),
+                    open_jobs: active_jobs,
+                    active_jobs,
+                    last_attempt_at,
+                    stale_jobs: u64::try_from(row.get::<_, i64>(12)?).unwrap_or(0),
+                    last_updated: u64::try_from(row.get::<_, i64>(13)?).unwrap_or(0),
+                    last_fetched: row
+                        .get::<_, Option<i64>>(14)?
+                        .and_then(|n| u64::try_from(n).ok()),
+                    coverage: row.get(15)?,
+                    next_eligible_at: (eligible > now_unix())
+                        .then(|| crate::timeutil::unix_to_rfc3339(eligible)),
                 })
             })
             .map_err(|_| IpcError::Internal)?
@@ -668,6 +780,69 @@ impl Services {
     }
 }
 
+fn next_auto_sync(last_attempt: Option<i64>, minutes: u32, now: i64) -> i64 {
+    let due = last_attempt
+        .map(|at| at + i64::from(minutes.max(15)) * 60)
+        .unwrap_or(now)
+        .max(now);
+    // Jobicy explicitly requests that automated passes avoid minute 00.
+    if due.rem_euclid(3600) < 60 {
+        due + 60
+    } else {
+        due
+    }
+}
+
+pub(crate) fn evaluate_saved_searches(
+    user: &rusqlite::Connection,
+    library: &rusqlite::Connection,
+) -> Result<Vec<(String, usize)>, IpcError> {
+    let checked_at = now_rfc3339();
+    let mut results = Vec::new();
+    let snapshot = library
+        .unchecked_transaction()
+        .map_err(|_| IpcError::OpenFailed)?;
+    for saved in workspace::list_saved_searches(user)?
+        .into_iter()
+        .filter(|s| s.notify)
+    {
+        // Timestamps have second precision. Overlap one second; a unique
+        // (saved_search_id, job_id) key makes the overlap idempotent.
+        let cutoff = parse_iso8601(&saved.last_checked_at)
+            .map(|at| crate::timeutil::unix_to_rfc3339(at - 1))
+            .ok_or(IpcError::UserDataUnavailable)?;
+        let mut query = SearchQuery {
+            first_seen_after: Some(cutoff),
+            freshness: crate::search::dto::Freshness::Active,
+            cursor: None,
+            limit: 50,
+            ..saved.query
+        };
+        let mut ids = Vec::new();
+        loop {
+            let page = search_catalog(&snapshot, &query, crate::library::LIBRARY_CATALOG_VERSION)?;
+            for item in page.items {
+                ids.push(item.id.as_i64()?);
+            }
+            let Some(next) = page.next_cursor else { break };
+            if query.cursor.as_ref() == Some(&next) {
+                return Err(IpcError::Internal);
+            }
+            query.cursor = Some(next);
+        }
+        // Advance the watermark only after every page is available.
+        let tx = user
+            .unchecked_transaction()
+            .map_err(|_| IpcError::UserDataUnavailable)?;
+        let inserted = workspace::record_alerts(&tx, &saved.id, &ids, &checked_at)?;
+        tx.commit().map_err(|_| IpcError::UserDataUnavailable)?;
+        if inserted > 0 {
+            results.push((saved.name, inserted));
+        }
+    }
+    Ok(results)
+}
+
 fn title_case(value: &str) -> String {
     value
         .split(['-', '_'])
@@ -692,17 +867,81 @@ pub(crate) struct SourceInfo {
     pub(crate) label: String,
     pub(crate) enabled: bool,
     pub(crate) origin: String,
+    pub(crate) last_attempt_at: Option<String>,
     pub(crate) last_success_at: Option<String>,
     pub(crate) last_error: Option<String>,
     pub(crate) last_added: u64,
     pub(crate) last_closed: u64,
     pub(crate) open_jobs: u64,
+    pub(crate) active_jobs: u64,
+    pub(crate) stale_jobs: u64,
+    pub(crate) last_updated: u64,
+    pub(crate) last_fetched: Option<u64>,
+    pub(crate) next_eligible_at: Option<String>,
+    pub(crate) coverage: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::{load_settings, save_settings, AppSettings};
     use crate::user::UserStore;
+
+    #[test]
+    fn schedule_respects_failed_attempt_and_avoids_minute_zero() {
+        assert_eq!(super::next_auto_sync(Some(75), 6 * 60, 135), 75 + 21600);
+        assert_eq!(super::next_auto_sync(None, 6 * 60, 3600), 3660);
+        assert_eq!(super::next_auto_sync(Some(0), 3 * 60, 10800), 10860);
+        assert_eq!(super::next_auto_sync(Some(0), 3 * 60, 11000), 11000);
+    }
+
+    #[test]
+    fn short_intervals_are_opt_in_and_respect_each_feeds_later_eligibility() {
+        let legacy: AppSettings =
+            serde_json::from_value(serde_json::json!({"syncAuto":false, "syncIntervalHours":12}))
+                .unwrap();
+        assert_eq!(legacy.interval_minutes(), 720);
+        assert!(!legacy.sync_auto);
+        assert!(legacy.validate().is_ok());
+        for minutes in [15, 30] {
+            let fast = AppSettings {
+                sync_interval_minutes: Some(minutes),
+                ..legacy.clone()
+            };
+            assert_eq!(fast.interval_minutes(), minutes);
+            assert!(fast.validate().is_ok());
+            assert!(!fast.sync_auto);
+            assert_eq!(
+                super::next_auto_sync(Some(100), minutes, 200),
+                100 + i64::from(minutes) * 60
+            );
+            // The provider next-eligible timestamp is never shortened.
+            assert_eq!(super::next_auto_sync(Some(100), minutes, 3700), 3700);
+        }
+        let hourly = AppSettings {
+            sync_interval_hours: 1,
+            ..legacy.clone()
+        };
+        assert!(hourly.validate().is_ok());
+        assert_eq!(hourly.interval_minutes(), 60);
+        for invalid in [0, 1, 5, 29, 60, u32::MAX] {
+            assert!(AppSettings {
+                sync_interval_minutes: Some(invalid),
+                ..legacy.clone()
+            }
+            .validate()
+            .is_err());
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let store = UserStore::for_test(directory.path().join("user.sqlite"));
+        let fast = AppSettings {
+            sync_interval_minutes: Some(15),
+            ..legacy
+        };
+        save_settings(&store, &fast).unwrap();
+        assert_eq!(load_settings(&store), fast);
+        save_settings(&store, &hourly).unwrap();
+        assert_eq!(load_settings(&store).interval_minutes(), 60);
+    }
 
     #[test]
     fn settings_default_to_privacy_preserving_values_and_round_trip() {

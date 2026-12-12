@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use semver::Version;
 use serde::{Deserialize, Serialize};
 
 const LATEST_RELEASE_API: &str = "https://api.github.com/repos/emmzde/GiveMeJob/releases/latest";
@@ -34,62 +35,52 @@ struct GithubRelease {
     prerelease: bool,
 }
 
-/// Parses "v2.1.0" / "2.1.0" / "2.1.0-beta.1" into comparable numbers. Pre-release
-/// versions sort below the release.
-pub(crate) fn parse_version(value: &str) -> Option<(u64, u64, u64, bool)> {
-    let trimmed = value.trim().trim_start_matches(['v', 'V']);
-    let (core, pre) = match trimmed.split_once('-') {
-        Some((core, pre)) => (core, !pre.is_empty()),
-        None => (trimmed, false),
-    };
-    let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
-    let major = parts.next()??;
-    let minor = parts.next().unwrap_or(Some(0))?;
-    let patch = parts.next().unwrap_or(Some(0))?;
-    Some((major, minor, patch, !pre))
+/// Stable releases are canonical SemVer, optionally prefixed by one v.
+/// Older releases also used a two-component tag (e.g. v1.1).
+fn parse_version(tag: &str) -> Option<Version> {
+    let value = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
+    if value.matches('.').count() == 1 && value.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
+        Version::parse(&format!("{value}.0")).ok()
+    } else {
+        Version::parse(value).ok()
+    }
 }
 
-/// True for pages of this project's repository on GitHub.
+fn stable_version(tag: &str) -> Option<Version> {
+    parse_version(tag).filter(|version| version.pre.is_empty())
+}
+
+/// The UI can open the release index or a single stable tag, never a supplied
+/// asset, another repository, or a URL with unrelated query parameters.
 pub(crate) fn is_project_url(url: &str) -> bool {
     url == RELEASES_PAGE
-        || (url.starts_with("https://github.com/emmzde/GiveMeJob/") && !url.contains(".."))
+        || url
+            .strip_prefix(RELEASES_PAGE)
+            .and_then(|tail| tail.strip_prefix("/tag/"))
+            .and_then(stable_version)
+            .is_some()
 }
 
-pub(crate) fn is_newer(candidate: &str, current: &str) -> bool {
-    match (parse_version(candidate), parse_version(current)) {
-        (Some(candidate), Some(current)) => candidate > current,
-        _ => false,
+fn evaluate(current: &str, release: GithubRelease) -> Result<UpdateInfo, String> {
+    if release.draft || release.prerelease {
+        return Err("not_stable".to_owned());
     }
-}
-
-pub(crate) fn evaluate(current: &str, release_json: &serde_json::Value) -> UpdateInfo {
-    let release = serde_json::from_value::<GithubRelease>(release_json.clone()).ok();
-    match release.filter(|release| !release.draft && !release.prerelease) {
-        Some(release) => {
-            let latest = release.tag_name.trim_start_matches(['v', 'V']).to_owned();
-            let release_url = if is_project_url(&release.html_url) {
-                release.html_url
-            } else {
-                RELEASES_PAGE.to_owned()
-            };
-            UpdateInfo {
-                current_version: current.to_owned(),
-                available: is_newer(&latest, current),
-                latest_version: Some(latest),
-                release_url,
-                notes: release.body.map(|body| body.chars().take(4000).collect()),
-                published_at: release.published_at,
-            }
-        }
-        None => UpdateInfo {
-            current_version: current.to_owned(),
-            latest_version: None,
-            available: false,
-            release_url: RELEASES_PAGE.to_owned(),
-            notes: None,
-            published_at: None,
-        },
-    }
+    let latest = stable_version(&release.tag_name).ok_or("invalid_release_tag")?;
+    let installed = parse_version(current).ok_or("invalid_current_version")?;
+    let expected = format!("{RELEASES_PAGE}/tag/{}", release.tag_name);
+    let release_url = if release.html_url == expected {
+        expected
+    } else {
+        RELEASES_PAGE.to_owned()
+    };
+    Ok(UpdateInfo {
+        current_version: current.to_owned(),
+        latest_version: Some(latest.to_string()),
+        available: latest.cmp_precedence(&installed).is_gt(),
+        release_url,
+        notes: release.body.map(|body| body.chars().take(4000).collect()),
+        published_at: release.published_at,
+    })
 }
 
 pub(crate) async fn check() -> Result<UpdateInfo, String> {
@@ -97,6 +88,7 @@ pub(crate) async fn check() -> Result<UpdateInfo, String> {
         .user_agent(concat!("GiveMeJob/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(15))
         .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "client".to_owned())?;
     let response = client
@@ -105,60 +97,97 @@ pub(crate) async fn check() -> Result<UpdateInfo, String> {
         .send()
         .await
         .map_err(|_| "network".to_owned())?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(evaluate(
-            env!("CARGO_PKG_VERSION"),
-            &serde_json::Value::Null,
-        ));
-    }
+    // A missing release, unavailable repository or invalid response is not
+    // evidence that this version is up to date.
     if !response.status().is_success() {
         return Err(format!("http_{}", response.status().as_u16()));
     }
-    let json = response
-        .json::<serde_json::Value>()
+    let release = response
+        .json::<GithubRelease>()
         .await
         .map_err(|_| "invalid_response".to_owned())?;
-    Ok(evaluate(env!("CARGO_PKG_VERSION"), &json))
+    evaluate(env!("CARGO_PKG_VERSION"), release)
 }
 
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
-    use super::{evaluate, is_newer, parse_version};
+    use super::{evaluate, is_project_url, GithubRelease, RELEASES_PAGE};
 
-    #[test]
-    fn versions_compare_semantically() {
-        assert!(is_newer("v2.0.1", "2.0.0"));
-        assert!(is_newer("2.1.0", "2.0.9"));
-        assert!(is_newer("2.0.0", "2.0.0-beta.2"));
-        assert!(!is_newer("2.0.0-beta.3", "2.0.0"));
-        assert!(!is_newer("1.9.9", "2.0.0"));
-        assert!(!is_newer("garbage", "2.0.0"));
-        assert_eq!(parse_version("v10.2"), Some((10, 2, 0, true)));
+    fn release(tag: &str) -> GithubRelease {
+        serde_json::from_value(json!({
+            "tag_name": tag,
+            "html_url": format!("{RELEASES_PAGE}/tag/{tag}"),
+            "published_at": "2026-12-01T00:00:00Z",
+        }))
+        .unwrap()
     }
 
     #[test]
-    fn release_payloads_are_evaluated_safely() {
-        let info = evaluate(
-            "2.0.0",
-            &json!({"tag_name": "v2.1.0", "html_url": "https://github.com/emmzde/GiveMeJob/releases/tag/v2.1.0", "body": "Notes", "published_at": "2027-01-01T00:00:00Z"}),
-        );
-        assert!(info.available);
+    fn uses_semver_precedence_including_legacy_tags_and_builds() {
+        for (candidate, current, expected) in [
+            ("v2.0.1", "2.0.0", true),
+            ("v2.10", "2.9.9", true),
+            ("2.0.0", "2.0.0-beta.2", true),
+            ("v2.0.0+ci.41", "2.0.0+ci.1", false),
+            ("2.0.0", "2.0.0", false),
+            ("1.9.9", "2.0.0", false),
+        ] {
+            assert_eq!(
+                evaluate(current, release(candidate)).unwrap().available,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn ignores_unpublished_and_invalid_releases_instead_of_claiming_up_to_date() {
+        for tag in [
+            "v2.0.0-rc.1",
+            "v3.0.0.0",
+            "vv3.0.0",
+            "03.0.0",
+            "3.0.0-",
+            "garbage",
+        ] {
+            assert!(evaluate("2.0.0", release(tag)).is_err(), "{tag}");
+        }
+        let mut item = release("v3.0.0");
+        item.prerelease = true;
+        assert!(evaluate("2.0.0", item).is_err());
+        let mut draft = release("v3.0.0");
+        draft.draft = true;
+        assert!(evaluate("2.0.0", draft).is_err());
+        assert!(evaluate("invalid", release("v3.0.0")).is_err());
+    }
+
+    #[test]
+    fn permits_only_the_project_release_index_and_stable_tag_pages() {
+        assert!(is_project_url(RELEASES_PAGE));
+        let mut item = release("v2.1.0");
+        item.body = Some("я".repeat(4100));
+        let info = evaluate("2.0.0", item).unwrap();
+        assert_eq!(info.notes.unwrap().chars().count(), 4000);
         assert_eq!(info.latest_version.as_deref(), Some("2.1.0"));
-        let spoofed = evaluate(
-            "2.0.0",
-            &json!({"tag_name": "v9.0.0", "html_url": "https://evil.example/download"}),
-        );
+        assert_eq!(info.release_url, format!("{RELEASES_PAGE}/tag/v2.1.0"));
+        assert!(is_project_url(&info.release_url));
+        for suffix in [
+            "/download/app.exe",
+            "/tag/v3.0.0?x=y",
+            "/tag/v3.0.0-beta",
+            "/tag/../",
+        ] {
+            assert!(!is_project_url(&format!("{RELEASES_PAGE}{suffix}")));
+        }
+        let mut other = release("v2.1.0");
+        other.html_url = "https://example.com/releases".to_owned();
+        assert_eq!(evaluate("2.0.0", other).unwrap().release_url, RELEASES_PAGE);
+        let mut mismatch = release("v2.1.0");
+        mismatch.html_url = format!("{RELEASES_PAGE}/tag/v1.0.0");
         assert_eq!(
-            spoofed.release_url,
-            "https://github.com/emmzde/GiveMeJob/releases"
+            evaluate("2.0.0", mismatch).unwrap().release_url,
+            RELEASES_PAGE
         );
-        let prerelease = evaluate(
-            "2.0.0",
-            &json!({"tag_name": "v3.0.0-rc.1", "html_url": "https://github.com/emmzde/GiveMeJob/releases/tag/v3.0.0-rc.1", "prerelease": true}),
-        );
-        assert!(!prerelease.available);
-        assert!(!evaluate("2.0.0", &serde_json::Value::Null).available);
     }
 }

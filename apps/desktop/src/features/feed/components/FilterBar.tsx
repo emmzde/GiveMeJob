@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { ChevronDown, X } from "lucide-react";
+import { Building2, ChevronDown, Layers3, MapPin, SlidersHorizontal, X } from "lucide-react";
 import { useId, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
 
@@ -26,42 +26,61 @@ import {
 } from "@/lib/catalog";
 import { formatNumber } from "@/lib/format";
 import { t, tf } from "@/lib/i18n";
+import { jobText } from "@/features/sync/presentation";
 
 const MAX_SALARY_USD_YEAR = 10_000_000;
 const POSTED_WITHIN_OPTIONS = [1, 3, 7, 14, 30] as const;
 
 function FilterPopover({
   label,
+  icon,
   activeCount,
   children,
   disabled,
-  width = 260,
+  onOpenChange,
+  width = 286,
 }: {
   label: string;
+  icon?: ReactNode;
   activeCount: number;
   children: ReactNode;
   disabled: boolean;
+  onOpenChange?(open: boolean): void;
   width?: number;
 }) {
   const [open, setOpen] = useState(false);
   const anchorRef = useRef<HTMLButtonElement>(null);
+  function changeOpen(next: boolean) {
+    setOpen(next);
+    onOpenChange?.(next);
+  }
   return (
     <>
       <button
+        aria-label={label}
+        title={label}
         aria-expanded={open}
         aria-haspopup="dialog"
         className="filter-trigger"
         data-active={activeCount > 0}
         disabled={disabled}
-        onClick={() => setOpen((value) => !value)}
+        onClick={() => changeOpen(!open)}
         ref={anchorRef}
         type="button"
       >
-        {label}
+        {icon}
+        <span>{label}</span>
         {activeCount > 0 ? <span className="tabular">{activeCount}</span> : null}
         <ChevronDown aria-hidden="true" />
       </button>
-      <Popover anchorRef={anchorRef} label={label} onClose={() => setOpen(false)} open={open} width={width}>
+      <Popover
+        anchorRef={anchorRef}
+        className="job-filter-popover"
+        label={label}
+        onClose={() => changeOpen(false)}
+        open={open}
+        width={width}
+      >
         <div className="grid gap-1 p-1">{children}</div>
       </Popover>
     </>
@@ -85,7 +104,7 @@ function CheckList<T extends string>({
           <label className="menu-item" key={option.value}>
             <input
               checked={checked}
-              className="size-3.5 accent-[var(--accent)]"
+              className="size-4 accent-[var(--accent)]"
               onChange={() =>
                 onChange(checked ? values.filter((value) => value !== option.value) : [...values, option.value])
               }
@@ -166,31 +185,36 @@ function SalaryFilter({ draft, onChange }: { draft: SearchDraft; onChange(draft:
 
 export function FilterBar({
   draft,
+  children,
   disabled,
   onChange,
 }: {
   draft: SearchDraft;
+  children?: ReactNode;
   disabled: boolean;
   onChange(draft: SearchDraft): void;
 }) {
+  const [expanded, setExpanded] = useState(false);
+  const [suggesting, setSuggesting] = useState<"skills" | "locations" | null>(null);
   const [skillQuery, setSkillQuery] = useState("");
   const [locationQuery, setLocationQuery] = useState("");
   const filterOptions = useQuery({
-    enabled: !disabled,
+    enabled: !disabled && expanded,
     queryFn: getFilterOptions,
     queryKey: ["catalog", "filter-options"],
   });
   const skillSuggestions = useQuery({
-    enabled: !disabled,
+    enabled: !disabled && suggesting === "skills",
     queryFn: () => autocompleteSkills(skillQuery, 20),
     queryKey: ["catalog", "autocomplete", "skills", skillQuery],
   });
   const locationSuggestions = useQuery({
-    enabled: !disabled,
+    enabled: !disabled && suggesting === "locations",
     queryFn: () => autocompleteLocations(locationQuery, 20),
     queryKey: ["catalog", "autocomplete", "locations", locationQuery],
   });
   const chips = getActiveFilterChips(draft);
+  const advancedCount = chips.length - draft.skills.length - draft.locations.length - draft.companies.length;
 
   const skills: FilterSuggestion[] = (skillSuggestions.data ?? [])
     .filter((suggestion) => !draft.skills.includes(suggestion.canonicalName))
@@ -206,171 +230,220 @@ export function FilterBar({
 
   return (
     <div aria-label={t("filters")} className="filter-bar" role="group">
-      <FilterPopover activeCount={draft.skills.length} disabled={disabled} label={t("skillsFilter")} width={300}>
-        <div className="p-1">
-          <FilterAutocomplete
-            disabled={disabled}
-            isLoading={skillSuggestions.isFetching}
-            label={t("skillsFilter")}
-            onQueryChange={setSkillQuery}
-            onSelect={(suggestion) => {
-              onChange({ ...draft, skills: [...draft.skills, suggestion.value] });
-              setSkillQuery("");
-            }}
-            placeholder={t("skillsPlaceholder")}
-            query={skillQuery}
-            suggestions={skills}
-          />
-        </div>
-      </FilterPopover>
-      <FilterPopover activeCount={draft.locations.length} disabled={disabled} label={t("locationsFilter")} width={300}>
-        <div className="p-1">
-          <FilterAutocomplete
-            disabled={disabled}
-            isLoading={locationSuggestions.isFetching}
-            label={t("locationsFilter")}
-            onQueryChange={setLocationQuery}
-            onSelect={(suggestion) => {
-              onChange({ ...draft, locations: [...draft.locations, suggestion.value] });
-              setLocationQuery("");
-            }}
-            placeholder={t("locationsPlaceholder")}
-            query={locationQuery}
-            suggestions={locations}
-          />
-        </div>
-      </FilterPopover>
-      <FilterPopover activeCount={draft.remoteModes.length} disabled={disabled} label={t("workMode")}>
-        <CheckList
-          onChange={(remoteModes) => onChange({ ...draft, remoteModes })}
-          options={(filterOptions.data?.remoteModes ?? remoteModeSchema.options).map((value) => ({
-            value,
-            label: remoteModeLabels[value],
-          }))}
-          values={draft.remoteModes}
-        />
-      </FilterPopover>
-      <FilterPopover activeCount={draft.seniorities.length} disabled={disabled} label={t("seniority")}>
-        <CheckList
-          onChange={(seniorities) => onChange({ ...draft, seniorities })}
-          options={(filterOptions.data?.seniorities ?? senioritySchema.options).map((value) => ({
-            value,
-            label: seniorityLabels[value],
-          }))}
-          values={draft.seniorities}
-        />
-      </FilterPopover>
-      <FilterPopover activeCount={draft.employmentTypes.length} disabled={disabled} label={t("employment")}>
-        <CheckList
-          onChange={(employmentTypes) => onChange({ ...draft, employmentTypes })}
-          options={(filterOptions.data?.employmentTypes ?? employmentTypeSchema.options).map((value) => ({
-            value,
-            label: employmentTypeLabels[value],
-          }))}
-          values={draft.employmentTypes}
-        />
-      </FilterPopover>
-      <FilterPopover
-        activeCount={(draft.salaryMinUsdYear === undefined ? 0 : 1) + (draft.salaryKnownOnly ? 1 : 0)}
-        disabled={disabled}
-        label={t("salary")}
-      >
-        <SalaryFilter draft={draft} onChange={onChange} />
-      </FilterPopover>
-      <FilterPopover
-        activeCount={(draft.postedWithinDays === undefined ? 0 : 1) + (draft.freshness === "open" ? 0 : 1)}
-        disabled={disabled}
-        label={t("freshness")}
-      >
-        <div className="menu-label">{t("postedWithin")}</div>
-        {[undefined, ...POSTED_WITHIN_OPTIONS].map((days) => (
-          <button
-            aria-pressed={draft.postedWithinDays === days}
-            className="menu-item"
-            key={days ?? "any"}
-            onClick={() => onChange({ ...draft, postedWithinDays: days })}
-            type="button"
-          >
-            <span className={`dot ${draft.postedWithinDays === days ? "dot-accent" : ""}`} aria-hidden="true" />
-            {days === undefined ? t("postedAnyTime") : tf("postedWithinChip", { days })}
-          </button>
-        ))}
-        <div className="menu-sep" />
-        <div className="menu-label">{t("vacancyStatus")}</div>
-        {(["open", "active", "all"] as const).map((freshness) => (
-          <button
-            aria-pressed={draft.freshness === freshness}
-            className="menu-item"
-            key={freshness}
-            onClick={() => onChange({ ...draft, freshness })}
-            title={t(
-              freshness === "open"
-                ? "freshnessOpenHint"
-                : freshness === "active"
-                  ? "freshnessActiveHint"
-                  : "freshnessAllHint",
-            )}
-            type="button"
-          >
-            <span className={`dot ${draft.freshness === freshness ? "dot-accent" : ""}`} aria-hidden="true" />
-            {t(freshness === "open" ? "freshnessOpen" : freshness === "active" ? "freshnessActive" : "freshnessAll")}
-          </button>
-        ))}
-      </FilterPopover>
-      <FilterPopover activeCount={draft.companies.length} disabled={disabled} label={t("companies")}>
-        <form
-          className="flex gap-1"
-          onSubmit={(event) => {
-            event.preventDefault();
-            const input = event.currentTarget.elements.namedItem("company") as HTMLInputElement;
-            const company = input.value.trim();
-            if (
-              company &&
-              !draft.companies.some((value) => value.toLowerCase() === company.toLowerCase()) &&
-              draft.companies.length < 20
-            ) {
-              onChange({ ...draft, companies: [...draft.companies, company] });
-              input.value = "";
-            }
-          }}
+      <div className="filter-tools">
+        <FilterPopover
+          icon={<Layers3 aria-hidden />}
+          activeCount={draft.skills.length}
+          disabled={disabled}
+          label={t("skillsFilter")}
+          onOpenChange={(open) => setSuggesting(open ? "skills" : null)}
+          width={328}
         >
-          <input
-            className="input min-w-0 flex-1"
-            aria-label={t("company")}
-            placeholder={t("company")}
-            name="company"
-            maxLength={100}
-            required
-          />
-          <button className="btn" type="submit" disabled={draft.companies.length >= 20}>
-            {t("add")}
-          </button>
-        </form>
-        <CheckList
-          onChange={(companies) => onChange({ ...draft, companies })}
-          options={draft.companies.map((value) => ({ label: value, value }))}
-          values={draft.companies}
-        />
-      </FilterPopover>
-      <FilterPopover activeCount={draft.sources.length} disabled={disabled} label={t("sources")}>
-        {(filterOptions.data?.sources ?? []).length === 0 ? (
-          <p className="px-2 py-1.5 text-[12px] text-[var(--text-tertiary)]">{t("sourcesLoading")}</p>
-        ) : (
+          <div className="p-1">
+            <FilterAutocomplete
+              disabled={disabled}
+              isLoading={skillSuggestions.isFetching}
+              label={t("skillsFilter")}
+              onQueryChange={setSkillQuery}
+              onSelect={(suggestion) => {
+                onChange({ ...draft, skills: [...draft.skills, suggestion.value] });
+                setSkillQuery("");
+              }}
+              placeholder={t("skillsPlaceholder")}
+              query={skillQuery}
+              suggestions={skills}
+            />
+          </div>
+        </FilterPopover>
+        <FilterPopover
+          icon={<MapPin aria-hidden />}
+          activeCount={draft.locations.length}
+          disabled={disabled}
+          label={t("locationsFilter")}
+          onOpenChange={(open) => setSuggesting(open ? "locations" : null)}
+          width={328}
+        >
+          <div className="p-1">
+            <FilterAutocomplete
+              disabled={disabled}
+              isLoading={locationSuggestions.isFetching}
+              label={t("locationsFilter")}
+              onQueryChange={setLocationQuery}
+              onSelect={(suggestion) => {
+                onChange({ ...draft, locations: [...draft.locations, suggestion.value] });
+                setLocationQuery("");
+              }}
+              placeholder={t("locationsPlaceholder")}
+              query={locationQuery}
+              suggestions={locations}
+            />
+          </div>
+        </FilterPopover>
+        <FilterPopover
+          icon={<Building2 aria-hidden />}
+          activeCount={draft.companies.length}
+          disabled={disabled}
+          label={t("companies")}
+        >
+          <form
+            className="flex gap-1"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const input = event.currentTarget.elements.namedItem("company") as HTMLInputElement;
+              const company = input.value.trim();
+              if (
+                company &&
+                !draft.companies.some((value) => value.toLowerCase() === company.toLowerCase()) &&
+                draft.companies.length < 20
+              ) {
+                onChange({ ...draft, companies: [...draft.companies, company] });
+                input.value = "";
+              }
+            }}
+          >
+            <input
+              className="input min-w-0 flex-1"
+              aria-label={t("company")}
+              placeholder={t("company")}
+              name="company"
+              maxLength={100}
+              required
+            />
+            <button className="btn" type="submit" disabled={draft.companies.length >= 20}>
+              {t("add")}
+            </button>
+          </form>
           <CheckList
-            onChange={(sources) => onChange({ ...draft, sources })}
-            options={(filterOptions.data?.sources ?? []).map(({ source, count }) => ({
-              value: source,
-              label: formatSourceLabel(source),
-              meta: formatNumber(count),
-            }))}
-            values={draft.sources}
+            onChange={(companies) => onChange({ ...draft, companies })}
+            options={draft.companies.map((value) => ({ label: value, value }))}
+            values={draft.companies}
           />
-        )}
-      </FilterPopover>
+        </FilterPopover>
+        <button
+          type="button"
+          className="filter-trigger filter-more"
+          data-active={advancedCount > 0}
+          disabled={disabled}
+          aria-expanded={expanded}
+          aria-controls="more-job-filters"
+          aria-label={t("moreFilters")}
+          title={t("moreFilters")}
+          onClick={() => setExpanded(!expanded)}
+        >
+          <SlidersHorizontal aria-hidden />
+          <span className="filter-more-label">{t("filters")}</span>
+          {advancedCount > 0 && <span className="tabular">{advancedCount}</span>}
+          <ChevronDown aria-hidden="true" />
+        </button>
+        {children}
+      </div>
+      <div
+        id="more-job-filters"
+        className="filter-expansion"
+        data-open={expanded}
+        aria-hidden={!expanded}
+        inert={!expanded}
+      >
+        <div className="filter-extra">
+          <FilterPopover activeCount={draft.remoteModes.length} disabled={disabled} label={t("workMode")}>
+            <CheckList
+              onChange={(remoteModes) => onChange({ ...draft, remoteModes })}
+              options={(filterOptions.data?.remoteModes ?? remoteModeSchema.options).map((value) => ({
+                value,
+                label: remoteModeLabels[value],
+              }))}
+              values={draft.remoteModes}
+            />
+          </FilterPopover>
+          <FilterPopover activeCount={draft.seniorities.length} disabled={disabled} label={t("seniority")}>
+            <CheckList
+              onChange={(seniorities) => onChange({ ...draft, seniorities })}
+              options={(filterOptions.data?.seniorities ?? senioritySchema.options).map((value) => ({
+                value,
+                label: seniorityLabels[value],
+              }))}
+              values={draft.seniorities}
+            />
+          </FilterPopover>
+          <FilterPopover activeCount={draft.employmentTypes.length} disabled={disabled} label={t("employment")}>
+            <CheckList
+              onChange={(employmentTypes) => onChange({ ...draft, employmentTypes })}
+              options={(filterOptions.data?.employmentTypes ?? employmentTypeSchema.options).map((value) => ({
+                value,
+                label: employmentTypeLabels[value],
+              }))}
+              values={draft.employmentTypes}
+            />
+          </FilterPopover>
+          <FilterPopover
+            activeCount={(draft.salaryMinUsdYear === undefined ? 0 : 1) + (draft.salaryKnownOnly ? 1 : 0)}
+            disabled={disabled}
+            label={t("salary")}
+          >
+            <SalaryFilter draft={draft} onChange={onChange} />
+          </FilterPopover>
+          <FilterPopover
+            activeCount={(draft.postedWithinDays === undefined ? 0 : 1) + (draft.freshness === "open" ? 0 : 1)}
+            disabled={disabled}
+            label={t("freshness")}
+          >
+            <div className="menu-label">{t("postedWithin")}</div>
+            {[undefined, ...POSTED_WITHIN_OPTIONS].map((days) => (
+              <button
+                aria-pressed={draft.postedWithinDays === days}
+                className="menu-item"
+                key={days ?? "any"}
+                onClick={() => onChange({ ...draft, postedWithinDays: days })}
+                type="button"
+              >
+                <span className={`dot ${draft.postedWithinDays === days ? "dot-accent" : ""}`} aria-hidden="true" />
+                {days === undefined ? t("postedAnyTime") : tf("postedWithinChip", { days })}
+              </button>
+            ))}
+            <div className="menu-sep" />
+            <div className="menu-label">{t("vacancyStatus")}</div>
+            {(["open", "active", "all"] as const).map((freshness) => (
+              <button
+                aria-pressed={draft.freshness === freshness}
+                className="menu-item"
+                key={freshness}
+                onClick={() => onChange({ ...draft, freshness })}
+                title={t(
+                  freshness === "open"
+                    ? "freshnessOpenHint"
+                    : freshness === "active"
+                      ? "freshnessActiveHint"
+                      : "freshnessAllHint",
+                )}
+                type="button"
+              >
+                <span className={`dot ${draft.freshness === freshness ? "dot-accent" : ""}`} aria-hidden="true" />
+                {freshness === "open" ? jobText("withStale") : t(freshness === "active" ? "freshnessActive" : "freshnessAll")}
+              </button>
+            ))}
+          </FilterPopover>
+          <FilterPopover activeCount={draft.sources.length} disabled={disabled} label={t("sources")}>
+            {(filterOptions.data?.sources ?? []).length === 0 ? (
+              <p className="px-2 py-1.5 text-[13px] text-[var(--text-tertiary)]">
+                {filterOptions.isPending ? t("sourcesLoading") : filterOptions.isError ? t("actionFailed") : jobText("noneAvailable")}
+              </p>
+            ) : (
+              <CheckList
+                onChange={(sources) => onChange({ ...draft, sources })}
+                options={(filterOptions.data?.sources ?? []).map(({ source, count }) => ({
+                  value: source,
+                  label: formatSourceLabel(source),
+                  meta: formatNumber(count),
+                }))}
+                values={draft.sources}
+              />
+            )}
+          </FilterPopover>
+        </div>
+      </div>
       {chips.length > 0 ? (
         <>
-          <span aria-hidden="true" className="mx-1 h-4 w-px bg-[var(--line)]" />
-          <div aria-label={t("selectedFilters")} className="contents" role="group">
+          <div aria-label={t("selectedFilters")} className="applied-filters" role="group">
             {chips.map((chip) => (
               <span className="chip chip-accent" key={chip.id}>
                 <span>{chip.label}</span>
@@ -383,15 +456,15 @@ export function FilterBar({
                 </button>
               </span>
             ))}
+            <button
+              className="link-button"
+              onClick={() => onChange(resetSearchFilters(draft))}
+              title={t("clearAllFiltersHint")}
+              type="button"
+            >
+              {t("clearAllFilters")}
+            </button>
           </div>
-          <button
-            className="link-button text-[12px]"
-            onClick={() => onChange(resetSearchFilters(draft))}
-            title={t("clearAllFiltersHint")}
-            type="button"
-          >
-            {t("clearAllFilters")}
-          </button>
         </>
       ) : null}
     </div>

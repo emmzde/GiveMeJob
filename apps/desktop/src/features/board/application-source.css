@@ -1,0 +1,13 @@
+/* The source is a sibling of the draggable button, not another interactive
+   element inside it. Reserve its own row so it never covers activity details. */
+.board-screen .board-card[data-source] { padding-bottom: 40px; }
+.board-screen .board-entry > .board-card-source {
+  position: absolute;
+  inset-inline-start: 13px;
+  bottom: 8px;
+  max-width: 88%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  line-height: 24px;
+}

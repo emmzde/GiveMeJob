@@ -6,8 +6,8 @@ import { ResourceState } from "@/components/ui/resource";
 import { Button } from "@/components/ui/button";
 import { EmmyAvatar } from "@/features/emmy/EmmyAvatar";
 import { emmyConfigurationQueryKey, useEmmyConfiguration } from "@/features/emmy/hooks";
-import { emmyApi } from "@/lib/emmy";
-import { t } from "@/lib/i18n";
+import { emmyApi, isEmmyEndpoint } from "@/lib/emmy";
+import { getActiveLocale, t } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 interface Preset {
@@ -27,7 +27,7 @@ const presets: readonly Preset[] = [
     baseUrl: "https://openrouter.ai/api/v1",
     modelExample: "openai/gpt-oss-20b:free",
   },
-  { id: "groq", label: "Groq", baseUrl: "https://api.groq.com/openai/v1", modelExample: "qwen/qwen3.6-27b" },
+  { id: "groq", label: "Groq", baseUrl: "https://api.groq.com/openai/v1", modelExample: "openai/gpt-oss-20b" },
   {
     id: "gemini",
     label: "Gemini",
@@ -166,13 +166,19 @@ function EmmyConnectionForm({
   builtInAvailable: boolean;
   customApi: { baseUrl: string; model: string; keyConfigured: boolean } | null;
 }) {
-  const mode = customApi ? "custom" : builtInAvailable ? "builtin" : "off";
+  const blocked = !!customApi && !customApi.baseUrl;
+  const mode = blocked ? "off" : customApi ? "custom" : builtInAvailable ? "builtin" : "off";
+  const isRu = getActiveLocale() === "ru";
   const queryClient = useQueryClient();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
   const [baseUrl, setBaseUrl] = useState(customApi?.baseUrl ?? "");
   const [model, setModel] = useState(customApi?.model ?? "");
   const activePreset = presets.find((preset) => normalizeUrl(preset.baseUrl) === normalizeUrl(baseUrl)) ?? null;
+
+  const sameEndpoint = !!customApi?.keyConfigured &&
+    customApi.baseUrl.replace(/\/+$/u, "") === baseUrl.trim().replace(/\/+$/u, "");
+  const invalidEndpoint = baseUrl.trim() !== "" && !isEmmyEndpoint(baseUrl);
 
   function applyPreset(preset: Preset): void {
     setBaseUrl(preset.baseUrl);
@@ -188,11 +194,15 @@ function EmmyConnectionForm({
     setBusy(true);
     setError(false);
     try {
+      if (!isEmmyEndpoint(baseUrl)) {
+        setError(true);
+        return;
+      }
       const next = await emmyApi.setCustomApi({
         baseUrl,
         model,
         key,
-        replaceKey: !customApi?.keyConfigured || key.trim().length > 0 || customApi.baseUrl !== baseUrl.trim(),
+        replaceKey: !sameEndpoint || key.trim().length > 0,
       });
       queryClient.setQueryData(emmyConfigurationQueryKey, next);
       const keyInput = form.elements.namedItem("key");
@@ -228,7 +238,10 @@ function EmmyConnectionForm({
         <div className="setting-text">
           <p className="setting-title">Emmy</p>
           <p className="setting-description">
-            {customApi ? (
+            {blocked ? (
+              isRu ? "Старый адрес отключён. Введите новый или удалите подключение." :
+                "The previous address is blocked. Replace or remove this connection."
+            ) : customApi ? (
               <>
                 {t("settingsEmmyOnHint")} <span className="emmy-connection-model">{customApi.model}</span> ·{" "}
                 {hostOf(customApi.baseUrl)}
@@ -283,6 +296,9 @@ function EmmyConnectionForm({
               className="input"
               maxLength={2_048}
               name="baseUrl"
+              aria-label={t("emmyBaseUrl")}
+              aria-invalid={invalidEndpoint}
+              aria-describedby="emmy-endpoint-hint"
               onChange={(event) => setBaseUrl(event.target.value)}
               placeholder="https://api.example.com/v1"
               required
@@ -290,6 +306,11 @@ function EmmyConnectionForm({
               type="url"
               value={baseUrl}
             />
+            <span id="emmy-endpoint-hint" className={invalidEndpoint ? "field-error" : "field-hint"}>
+              {isRu
+                ? "HTTPS без параметров и ключей в адресе. HTTP доступен только для локальных моделей на этом компьютере."
+                : "Use HTTPS without parameters or keys in the URL. HTTP is only available for local models on this computer."}
+            </span>
           </label>
           <label className="field">
             <span>{t("emmyModel")}</span>
@@ -307,14 +328,15 @@ function EmmyConnectionForm({
           <label className="field">
             <span>
               {t("emmyApiKey")}
-              {customApi?.keyConfigured ? <KeyRound aria-hidden="true" className="field-badge size-3.5" /> : null}
+              {sameEndpoint ? <KeyRound aria-hidden="true" className="field-badge size-3.5" /> : null}
             </span>
             <input
-              autoComplete="off"
+              key={baseUrl.trim()}
+              autoComplete="new-password"
               className="input"
               maxLength={512}
               name="key"
-              placeholder={customApi?.keyConfigured ? t("emmyKeepCurrentKey") : t("emmyOptionalKey")}
+              placeholder={sameEndpoint ? t("emmyKeepCurrentKey") : t("emmyOptionalKey")}
               spellCheck={false}
               type="password"
             />
@@ -346,7 +368,7 @@ function EmmyConnectionForm({
               <span className="hidden sm:inline">{t("emmyRemoveApi")}</span>
             </Button>
           ) : null}
-          <button className="btn btn-primary" disabled={busy} type="submit">
+          <button className="btn btn-primary" disabled={busy || invalidEndpoint} type="submit">
             {busy ? t("emmySavingKey") : customApi ? t("emmyUpdateApi") : t("emmyConnectApi")}
           </button>
         </div>

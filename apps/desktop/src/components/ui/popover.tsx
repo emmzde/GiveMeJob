@@ -17,7 +17,17 @@ interface PopoverProps {
 }
 
 /** Lightweight anchored popover rendered in a portal. */
-export function Popover({ anchorRef, open, onClose, children, align = "start", className, role = "dialog", label, width }: PopoverProps) {
+export function Popover({
+  anchorRef,
+  open,
+  onClose,
+  children,
+  align = "start",
+  className,
+  role = "dialog",
+  label,
+  width,
+}: PopoverProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState<{ top: number; left: number } | null>(null);
 
@@ -29,21 +39,51 @@ export function Popover({ anchorRef, open, onClose, children, align = "start", c
     let left = align === "end" ? anchor.right - panelWidth : anchor.left;
     left = Math.max(8, Math.min(left, window.innerWidth - panelWidth - 8));
     let top = anchor.bottom + 4;
-    if (top + panelHeight > window.innerHeight - 8 && anchor.top - panelHeight - 4 > 8) top = anchor.top - panelHeight - 4;
-    setPosition({ top, left });
+    if (top + panelHeight > window.innerHeight - 8 && anchor.top - panelHeight - 4 > 8)
+      top = anchor.top - panelHeight - 4;
+    top = Math.min(top, Math.max(8, window.innerHeight - panelHeight - 8));
+    setPosition((previous) => (previous?.top === top && previous.left === left ? previous : { top, left }));
   }, [align, anchorRef, width]);
 
   useLayoutEffect(() => {
     if (!open) return;
     place();
-  }, [open, place]);
+    const panel = panelRef.current;
+    if (!panel) return;
+    if (role === "dialog") {
+      panel
+        .querySelector<HTMLElement>("[data-autofocus], input:not([disabled]), button:not([disabled])")
+        ?.focus({ preventScroll: true });
+    }
+    const observer = new ResizeObserver(place);
+    observer.observe(panel);
+    return () => observer.disconnect();
+  }, [open, place, role]);
 
   useEffect(() => {
     if (!open) return;
+    // A pane can be hidden while this portal remains mounted (switch screen,
+    // or shrink the workspace while the job inspector is open).
+    function updateAnchor(): void {
+      const anchor = anchorRef.current;
+      if (!anchor || anchor.closest("[hidden]") || getComputedStyle(anchor).visibility === "hidden") {
+        onClose();
+        return;
+      }
+      place();
+    }
+    const anchorObserver = new ResizeObserver(updateAnchor);
+    if (anchorRef.current) anchorObserver.observe(anchorRef.current);
     function onPointer(event: MouseEvent): void {
       const target = event.target as Node;
       if (panelRef.current?.contains(target) || anchorRef.current?.contains(target)) return;
       onClose();
+    }
+    function onScroll(event: Event): void {
+      // Scrolling a long result list or a menu's own options does not move
+      // an anchor outside that list. Avoid a forced layout on those frames.
+      if (event.target instanceof Element && !event.target.contains(anchorRef.current)) return;
+      place();
     }
     function onKey(event: KeyboardEvent): void {
       if (event.key === "Escape") {
@@ -54,11 +94,14 @@ export function Popover({ anchorRef, open, onClose, children, align = "start", c
     }
     window.addEventListener("mousedown", onPointer);
     window.addEventListener("keydown", onKey, true);
-    window.addEventListener("resize", place);
+    window.addEventListener("resize", updateAnchor);
+    window.addEventListener("scroll", onScroll, true);
     return () => {
       window.removeEventListener("mousedown", onPointer);
       window.removeEventListener("keydown", onKey, true);
-      window.removeEventListener("resize", place);
+      anchorObserver.disconnect();
+      window.removeEventListener("resize", updateAnchor);
+      window.removeEventListener("scroll", onScroll, true);
     };
   }, [anchorRef, onClose, open, place]);
 
@@ -106,17 +149,24 @@ export function Menu({
   const listRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!open) return;
-    const frame = requestAnimationFrame(() => listRef.current?.querySelector<HTMLButtonElement>("button:not([disabled])")?.focus());
+    const frame = requestAnimationFrame(() =>
+      listRef.current?.querySelector<HTMLButtonElement>("button:not([disabled])")?.focus(),
+    );
     return () => cancelAnimationFrame(frame);
   }, [open]);
 
   function onKeyDown(event: React.KeyboardEvent<HTMLDivElement>): void {
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
     const buttons = [...(listRef.current?.querySelectorAll<HTMLButtonElement>("button:not([disabled])") ?? [])];
     const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
-    const next = buttons[(index + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length];
-    next?.focus();
+    const next = {
+      Home: 0,
+      End: buttons.length - 1,
+      ArrowUp: (index - 1 + buttons.length) % buttons.length,
+      ArrowDown: (index + 1) % buttons.length,
+    }[event.key];
+    if (next !== undefined) buttons[next]?.focus();
   }
 
   return (

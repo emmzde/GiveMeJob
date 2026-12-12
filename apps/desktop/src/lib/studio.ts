@@ -92,6 +92,8 @@ const interviewSessionSchema = z.object({
 /** Content stored for an interview practice session. */
 export const interviewSessionContentSchema = z.object({
   jobId: z.string(),
+  source: z.string().optional(),
+  sourceUrl: z.string().optional(),
   language: z.enum(["ru", "en"]),
   questions: z.array(interviewQuestionSchema),
   answers: z.array(

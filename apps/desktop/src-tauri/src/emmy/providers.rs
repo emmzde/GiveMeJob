@@ -14,6 +14,10 @@ const ANTHROPIC_ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 const ANTHROPIC_VERSION: &str = "2026-10-21";
 const MAX_PROVIDER_RESPONSE_BYTES: usize = 256 * 1024;
 
+#[cfg(test)]
+#[path = "provider_loopback.rs"]
+mod loopback;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ModelMessageRole {
     User,
@@ -60,7 +64,13 @@ pub(crate) struct HttpProviderTransport {
 
 impl HttpProviderTransport {
     pub(crate) fn new() -> Result<Self, LlmError> {
-        let client = Client::builder()
+        Self::build(Client::builder())
+    }
+
+    fn build(builder: reqwest::ClientBuilder) -> Result<Self, LlmError> {
+        // Never replay a résumé, message or provider headers at a redirected URL.
+        let client = builder
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("GiveMeJob!/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|_| LlmError::Unavailable)?;
@@ -102,7 +112,7 @@ impl HttpProviderTransport {
         let response = self
             .client
             .post(ANTHROPIC_ENDPOINT)
-            .header("x-api-key", api_key)
+            .header("x-api-key", secret_header(api_key)?)
             .header("anthropic-version", ANTHROPIC_VERSION)
             .json(&body)
             .send()
@@ -118,22 +128,13 @@ impl HttpProviderTransport {
         let response = self
             .client
             .post(endpoint)
-            .header("x-goog-api-key", api_key)
+            .header("x-goog-api-key", secret_header(api_key)?)
             .json(&body)
             .send()
             .await
             .map_err(map_reqwest_error)?;
         let response = checked_response(response).await?;
-        let envelope: GeminiEnvelope =
-            serde_json::from_slice(&response).map_err(|_| LlmError::Schema)?;
-        envelope
-            .candidates
-            .into_iter()
-            .next()
-            .and_then(|candidate| candidate.content)
-            .and_then(|content| content.parts.into_iter().find_map(|part| part.text))
-            .filter(|content| !content.trim().is_empty())
-            .ok_or(LlmError::Schema)
+        parse_gemini_response(&response)
     }
 }
 
@@ -219,6 +220,18 @@ fn openai_body(request: &ProviderRequest) -> Result<Value, LlmError> {
     if let Some(response_format) = response_format {
         body["response_format"] = response_format;
     }
+    // Apply the same provider restriction to the explicit OpenRouter preset;
+    // a custom proxy is a separate service and controls its own policies.
+    let openrouter = request.provider == EmmyProvider::Openrouter
+        || (request.provider == EmmyProvider::Custom
+            && request
+                .custom_base_url
+                .as_deref()
+                .and_then(|base| super::contracts::custom_endpoint(base).ok())
+                .is_some_and(|url| url.host_str() == Some("openrouter.ai")));
+    if openrouter {
+        body["provider"] = json!({ "data_collection": "deny" });
+    }
     if request.provider == EmmyProvider::Openrouter {
         body["reasoning"] = json!({ "enabled": false, "exclude": true });
         if request.native_tools {
@@ -230,7 +243,7 @@ fn openai_body(request: &ProviderRequest) -> Result<Value, LlmError> {
             });
         }
         if output_mode != OpenAiOutputMode::PromptSchema || request.native_tools {
-            body["provider"] = json!({ "require_parameters": true });
+            body["provider"]["require_parameters"] = json!(true);
         }
     }
     Ok(body)
@@ -324,13 +337,27 @@ fn inline_local_references(
 }
 
 fn parse_openai_response(response: &[u8]) -> Result<String, LlmError> {
-    let message = serde_json::from_slice::<OpenAiEnvelope>(response)
+    let choice = serde_json::from_slice::<OpenAiEnvelope>(response)
         .map_err(|_| LlmError::Schema)?
         .choices
         .into_iter()
         .next()
-        .map(|choice| choice.message)
         .ok_or(LlmError::Schema)?;
+    // A provider can return HTTP 200 with a partial message or a tool
+    // invocation it explicitly did not finish. Never execute or show it.
+    match choice.finish_reason.as_deref() {
+        Some("length" | "max_tokens" | "error") => return Err(LlmError::Schema),
+        Some("content_filter" | "safety") => return Err(LlmError::Unavailable),
+        _ => {}
+    }
+    let message = choice.message;
+    if message
+        .refusal
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return Err(LlmError::Unavailable);
+    }
     match message.tool_calls.as_slice() {
         [] => message
             .content
@@ -350,6 +377,32 @@ fn parse_openai_response(response: &[u8]) -> Result<String, LlmError> {
         }
         _ => Err(LlmError::Schema),
     }
+}
+
+fn parse_gemini_response(response: &[u8]) -> Result<String, LlmError> {
+    let candidate = serde_json::from_slice::<GeminiEnvelope>(response)
+        .map_err(|_| LlmError::Schema)?
+        .candidates
+        .into_iter()
+        .next()
+        .ok_or(LlmError::Schema)?;
+    match candidate.finish_reason.as_deref() {
+        None | Some("STOP") => {}
+        Some("MAX_TOKENS") => return Err(LlmError::Schema),
+        Some(_) => return Err(LlmError::Unavailable),
+    }
+    let answer: String = candidate
+        .content
+        .ok_or(LlmError::Schema)?
+        .parts
+        .into_iter()
+        .filter(|part| !part.thought)
+        .filter_map(|part| part.text)
+        .collect();
+    if answer.trim().is_empty() {
+        return Err(LlmError::Schema);
+    }
+    Ok(answer)
 }
 
 fn gemini_body(request: &ProviderRequest) -> Value {
@@ -489,7 +542,7 @@ fn parse_anthropic_response(response: &[u8]) -> Result<String, LlmError> {
 }
 
 fn custom_chat_endpoint(base_url: &str) -> Result<reqwest::Url, LlmError> {
-    let mut url = reqwest::Url::parse(base_url).map_err(|_| LlmError::InvalidRequest)?;
+    let mut url = super::contracts::custom_endpoint(base_url)?;
     if !url
         .path()
         .trim_end_matches('/')
@@ -528,7 +581,14 @@ fn map_reqwest_error(error: reqwest::Error) -> LlmError {
     }
 }
 
-async fn checked_response(response: Response) -> Result<Vec<u8>, LlmError> {
+fn secret_header(key: &str) -> Result<reqwest::header::HeaderValue, LlmError> {
+    let mut header =
+        reqwest::header::HeaderValue::from_str(key).map_err(|_| LlmError::InvalidRequest)?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+async fn checked_response(mut response: Response) -> Result<Vec<u8>, LlmError> {
     let status = response.status();
     if let Some(error) = status_error(status, retry_after_seconds(&response)) {
         return Err(error);
@@ -539,11 +599,14 @@ async fn checked_response(response: Response) -> Result<Vec<u8>, LlmError> {
     {
         return Err(LlmError::Schema);
     }
-    let bytes = response.bytes().await.map_err(map_reqwest_error)?;
-    if bytes.len() > MAX_PROVIDER_RESPONSE_BYTES {
-        return Err(LlmError::Schema);
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(map_reqwest_error)? {
+        if chunk.len() > MAX_PROVIDER_RESPONSE_BYTES.saturating_sub(bytes.len()) {
+            return Err(LlmError::Schema);
+        }
+        bytes.extend_from_slice(&chunk);
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 fn status_error(status: StatusCode, retry_after_seconds: Option<u64>) -> Option<LlmError> {
@@ -584,12 +647,14 @@ struct OpenAiEnvelope {
 
 #[derive(Deserialize)]
 struct OpenAiChoice {
+    finish_reason: Option<String>,
     message: OpenAiResponseMessage,
 }
 
 #[derive(Deserialize)]
 struct OpenAiResponseMessage {
     content: Option<String>,
+    refusal: Option<String>,
     #[serde(default)]
     tool_calls: Vec<OpenAiToolCall>,
 }
@@ -613,6 +678,8 @@ struct GeminiEnvelope {
 
 #[derive(Deserialize)]
 struct GeminiCandidate {
+    #[serde(rename = "finishReason")]
+    finish_reason: Option<String>,
     content: Option<GeminiContent>,
 }
 
@@ -625,6 +692,8 @@ struct GeminiContent {
 #[derive(Deserialize)]
 struct GeminiPart {
     text: Option<String>,
+    #[serde(default)]
+    thought: bool,
 }
 
 #[cfg(test)]
@@ -685,6 +754,16 @@ mod tests {
     }
 
     #[test]
+    fn public_release_redacts_headers_and_refuses_redirects_and_unsafe_stored_urls() {
+        let header = super::secret_header("synthetic-key").unwrap();
+        assert!(header.is_sensitive());
+        assert!(!format!("{header:?}").contains("synthetic-key"));
+        assert!(super::secret_header("bad\nvalue").is_err());
+        assert!(custom_chat_endpoint("http://public.example.test/v1").is_err());
+        assert!(super::status_error(reqwest::StatusCode::TEMPORARY_REDIRECT, None).is_some());
+    }
+
+    #[test]
     fn custom_base_url_accepts_local_servers_and_appends_the_chat_path() {
         let endpoint = custom_chat_endpoint("http://127.0.0.1:1234/v1")
             .expect("local OpenAI-compatible endpoints should be accepted");
@@ -699,14 +778,15 @@ mod tests {
 
     #[test]
     fn provider_specific_structured_output_modes_match_supported_apis() {
-        let groq = openai_body(&request(EmmyProvider::Groq, "qwen/qwen3.6-27b"))
+        let groq = openai_body(&request(EmmyProvider::Groq, "openai/gpt-oss-20b"))
             .expect("Groq body should build");
-        assert_eq!(groq["response_format"]["type"], "json_object");
+        assert_eq!(groq["response_format"]["type"], "json_schema");
+        assert_eq!(groq["response_format"]["json_schema"]["strict"], true);
         assert_eq!(groq["max_completion_tokens"], 1200);
         assert!(groq.get("max_tokens").is_none());
-        assert!(groq["messages"][0]["content"]
-            .as_str()
-            .is_some_and(|prompt| prompt.contains("JSON Schema")));
+        let compatible = openai_body(&request(EmmyProvider::Groq, "legacy-compatible"))
+            .expect("compatible model body");
+        assert_eq!(compatible["response_format"]["type"], "json_object");
 
         for model in [
             "inclusionai/ling-3.0-flash:free",
@@ -717,7 +797,7 @@ mod tests {
             let body = openai_body(&request(EmmyProvider::Openrouter, model))
                 .expect("OpenRouter prompt-schema body should build");
             assert!(body.get("response_format").is_none());
-            assert!(body.get("provider").is_none());
+            assert_eq!(body["provider"]["data_collection"], "deny");
             assert!(body["messages"][0]["content"]
                 .as_str()
                 .is_some_and(|prompt| prompt.contains("JSON Schema")));
@@ -762,6 +842,15 @@ mod tests {
             ]
         );
         assert_eq!(native["provider"]["require_parameters"], true);
+        assert_eq!(native["provider"]["data_collection"], "deny");
+        let mut preset = request(EmmyProvider::Custom, "explicit-model");
+        preset.custom_base_url = Some("https://openrouter.ai/api/v1".into());
+        assert_eq!(
+            openai_body(&preset).unwrap()["provider"]["data_collection"],
+            "deny"
+        );
+        preset.custom_base_url = Some("http://localhost:11434/v1".into());
+        assert!(openai_body(&preset).unwrap().get("provider").is_none());
         assert!(!serde_json::to_string(&native["tools"])
             .expect("tools should encode")
             .contains("\"$ref\""));
@@ -774,6 +863,51 @@ mod tests {
         assert!(body["generationConfig"].get("temperature").is_none());
         assert!(body["generationConfig"].get("topP").is_none());
         assert!(body["generationConfig"].get("topK").is_none());
+    }
+
+    #[test]
+    fn partial_or_filtered_answers_and_unfinished_actions_are_not_consumed() {
+        for (reason, expected) in [
+            ("length", LlmError::Schema),
+            ("content_filter", LlmError::Unavailable),
+            ("error", LlmError::Schema),
+        ] {
+            let raw = json!({"choices":[{"finish_reason": reason, "message":{"content":"partial answer"}}]});
+            assert_eq!(
+                parse_openai_response(raw.to_string().as_bytes()),
+                Err(expected)
+            );
+        }
+        let refused = br#"{"choices":[{"message":{"content":"partial","refusal":"declined"}}]}"#;
+        assert_eq!(parse_openai_response(refused), Err(LlmError::Unavailable));
+        let unfinished = json!({"choices":[{"finish_reason":"length", "message":{
+            "tool_calls":[{"function":{"name":"get_job","arguments":"{}"}}]
+        }}]});
+        assert_eq!(
+            parse_openai_response(unfinished.to_string().as_bytes()),
+            Err(LlmError::Schema)
+        );
+        let parts = json!([
+            {"thought":true,"text":"metadata only"},
+            {"text":"visible "}, {"text":"answer"}
+        ]);
+        for (finish, expected) in [
+            ("MAX_TOKENS", Err(LlmError::Schema)),
+            ("SAFETY", Err(LlmError::Unavailable)),
+            ("STOP", Ok("visible answer".to_owned())),
+        ] {
+            let raw = json!({"candidates":[{"finishReason":finish, "content":{"parts":parts}}]});
+            assert_eq!(
+                super::parse_gemini_response(raw.to_string().as_bytes()),
+                expected
+            );
+        }
+        assert_eq!(
+            super::parse_anthropic_response(
+                br#"{"stop_reason":"max_tokens","content":[{"type":"text","text":"partial"}]}"#
+            ),
+            Err(LlmError::Schema)
+        );
     }
 
     #[test]

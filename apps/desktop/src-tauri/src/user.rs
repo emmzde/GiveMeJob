@@ -32,10 +32,6 @@ const USER_SCHEMA_VERSION: &str = "2";
 const PRE_MIGRATION_BACKUP: &str = "user.pre-v2-backup.sqlite";
 
 const USER_SCHEMA: &str = r#"
-PRAGMA foreign_keys = ON;
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
-
 CREATE TABLE IF NOT EXISTS user_meta (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -755,28 +751,174 @@ impl UserStore {
         let path = self.path.as_ref().ok_or(IpcError::UserDataUnavailable)?;
         let parent = path.parent().ok_or(IpcError::UserDataUnavailable)?;
         fs::create_dir_all(parent).map_err(|_| IpcError::UserDataUnavailable)?;
-        let connection = Connection::open(path).map_err(|_| IpcError::UserDataUnavailable)?;
+        let mut connection = Connection::open(path).map_err(user_storage)?;
         connection
-            .busy_timeout(Duration::from_secs(2))
-            .map_err(|_| IpcError::UserDataUnavailable)?;
-        connection
-            .execute_batch(USER_SCHEMA)
-            .map_err(|_| IpcError::UserDataUnavailable)?;
-        let schema_version: String = connection
-            .query_row(
-                "SELECT value FROM user_meta WHERE key = 'schema_version'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|_| IpcError::UserDataUnavailable)?;
-        let mut connection = connection;
-        match schema_version.as_str() {
-            "1" => migrate_v1_to_v2(path, &mut connection)?,
-            USER_SCHEMA_VERSION => {}
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(user_storage)?;
+        connection.execute_batch("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF; PRAGMA synchronous = NORMAL;").map_err(user_storage)?;
+        match user_schema_version(&connection)?.as_deref() {
+            Some(USER_SCHEMA_VERSION) => return Ok(connection),
+            Some("1") | None => {}
+            // Never run the current DDL against a newer or foreign database.
             _ => return Err(IpcError::UserDataUnavailable),
         }
+
+        // More than one IPC command can arrive while the first window opens.
+        // Serialize bootstrap and re-check the marker after taking the lock.
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(parent.join("user-migration.lock"))
+            .map_err(|_| IpcError::UserDataUnavailable)?;
+        fs2::FileExt::lock_exclusive(&lock).map_err(|_| IpcError::UserDataUnavailable)?;
+        match user_schema_version(&connection)?.as_deref() {
+            Some(USER_SCHEMA_VERSION) => return Ok(connection),
+            Some("1") => snapshot_before_upgrade(&connection, parent)?,
+            None => {}
+            _ => return Err(IpcError::UserDataUnavailable),
+        }
+        connection
+            .execute_batch("PRAGMA journal_mode = WAL;")
+            .map_err(user_storage)?;
+        migrate_v1_to_v2(&mut connection)?;
         Ok(connection)
     }
+}
+
+/// Exercise the same migration a v1 user will see, in a caller-owned fresh
+/// diagnostic directory. This never consults the normal profile path.
+pub(crate) fn probe_migration(root: &Path) -> Result<UserStore, IpcError> {
+    let path = root.join("user.sqlite");
+    if path.exists() {
+        return Err(IpcError::UserDataUnavailable);
+    }
+    {
+        let legacy = Connection::open(&path).map_err(user_storage)?;
+        legacy.execute_batch(USER_SCHEMA).map_err(user_storage)?;
+        legacy.execute_batch(
+            "INSERT INTO settings VALUES ('diagnostic','1','2026-01-01T00:00:00Z');
+             INSERT INTO shortlist (job_id,catalog_version,saved_at) VALUES (1,'1','2026-01-01T00:00:00Z');",
+        ).map_err(user_storage)?;
+    }
+    let store = UserStore { path: Some(path) };
+    let _ = store.connection()?;
+    if !root.join(PRE_MIGRATION_BACKUP).is_file() {
+        return Err(IpcError::UserDataUnavailable);
+    }
+    Ok(store)
+}
+
+fn user_storage(_: rusqlite::Error) -> IpcError {
+    IpcError::UserDataUnavailable
+}
+
+fn user_schema_version(connection: &Connection) -> Result<Option<String>, IpcError> {
+    let empty = connection
+        .query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(user_storage)?;
+    if empty {
+        return Ok(None);
+    }
+    connection
+        .query_row(
+            "SELECT value FROM user_meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .map(Some)
+        .map_err(user_storage)
+}
+
+fn snapshot_before_upgrade(connection: &Connection, directory: &Path) -> Result<(), IpcError> {
+    let path = directory.join(PRE_MIGRATION_BACKUP);
+    let path = if path.exists() {
+        directory.join(format!(
+            "user.pre-v2-backup-{}.sqlite",
+            new_local_id(connection)?
+        ))
+    } else {
+        path
+    };
+    let snapshot = tempfile::NamedTempFile::new_in(directory)
+        .map_err(|_| IpcError::UserDataUnavailable)?
+        .into_temp_path();
+    connection
+        .execute("VACUUM INTO ?1", [snapshot.to_string_lossy().to_string()])
+        .map_err(user_storage)?;
+    {
+        let check =
+            Connection::open_with_flags(&snapshot, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(user_storage)?;
+        let integrity: String = check
+            .query_row("PRAGMA quick_check", [], |row| row.get(0))
+            .map_err(user_storage)?;
+        if integrity != "ok" || user_schema_version(&check)?.as_deref() != Some("1") {
+            return Err(IpcError::UserDataUnavailable);
+        }
+    }
+    snapshot
+        .persist_noclobber(path)
+        .map_err(|_| IpcError::UserDataUnavailable)
+}
+
+/// Only call on an extracted, integrity-checked copy, never the active database.
+/// Migrate and validate there so a failed upgrade cannot replace the profile.
+pub(crate) fn prepare_restored_database(path: &Path) -> Result<(), IpcError> {
+    let store = UserStore {
+        path: Some(path.to_path_buf()),
+    };
+    let db = store.open()?;
+    let reference = Connection::open_in_memory().map_err(user_storage)?;
+    let mut reference = reference;
+    migrate_v1_to_v2(&mut reference)?;
+    let mut tables = reference
+        .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        .map_err(user_storage)?;
+    let names = tables
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(user_storage)?;
+    for name in names {
+        let name = name.map_err(user_storage)?;
+        let columns = |conn: &Connection| -> Result<Vec<(String, String, i64)>, IpcError> {
+            let mut statement = conn
+                .prepare("SELECT name,type,pk FROM pragma_table_info(?1) ORDER BY name")
+                .map_err(user_storage)?;
+            let rows = statement
+                .query_map([&name], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .map_err(user_storage)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(user_storage)
+        };
+        if columns(&reference)? != columns(&db)? {
+            return Err(IpcError::InvalidQuery);
+        }
+    }
+    if db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(user_storage)?
+    {
+        return Err(IpcError::InvalidQuery);
+    }
+    // A preference stored on another computer is not consent to make network
+    // requests or show private reminders on this one.
+    db.execute(
+        "UPDATE settings SET value_json = json_set(value_json,
+          '$.syncAuto', json('false'), '$.checkUpdates', json('false'),
+          '$.notifyReminders', json('false'), '$.notifyNewMatches', json('false'))
+         WHERE key='app'",
+        [],
+    )
+    .map_err(user_storage)?;
+    Ok(())
 }
 
 fn set_shortlist_on(
@@ -845,29 +987,14 @@ fn table_has_column(connection: &Connection, table: &str, column: &str) -> Resul
     Ok(names.iter().any(|name| name == column))
 }
 
-/// Upgrades a v1 user database in one transaction after writing a consistent
-/// backup copy next to it (only when the database already holds user data).
-fn migrate_v1_to_v2(path: &Path, connection: &mut Connection) -> Result<(), IpcError> {
-    let has_data: bool = connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM profile) OR EXISTS(SELECT 1 FROM shortlist) OR EXISTS(SELECT 1 FROM conversations)",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|_| IpcError::UserDataUnavailable)?;
-    if has_data {
-        if let Some(parent) = path.parent() {
-            let backup = parent.join(PRE_MIGRATION_BACKUP);
-            if !backup.exists() {
-                connection
-                    .execute("VACUUM INTO ?1", [backup.to_string_lossy().to_string()])
-                    .map_err(|_| IpcError::UserDataUnavailable)?;
-            }
-        }
-    }
+/// All schema additions, new and migrated, have one transaction boundary.
+fn migrate_v1_to_v2(connection: &mut Connection) -> Result<(), IpcError> {
     let transaction = connection
         .transaction()
         .map_err(|_| IpcError::UserDataUnavailable)?;
+    transaction
+        .execute_batch(USER_SCHEMA)
+        .map_err(user_storage)?;
     transaction
         .execute_batch(WORKSPACE_SCHEMA)
         .map_err(|_| IpcError::UserDataUnavailable)?;
@@ -1295,6 +1422,62 @@ mod tests {
     }
 
     #[test]
+    fn restored_v1_archive_retains_shortlist_and_profile_and_clears_network_consent() {
+        let root = tempdir().unwrap();
+        let archived = root.path().join("old.sqlite");
+        {
+            let old = rusqlite::Connection::open(&archived).unwrap();
+            old.execute_batch(super::USER_SCHEMA).unwrap();
+            old.execute_batch(
+                r#"INSERT INTO profile(id,preferred_roles_json,skills_json,created_at,updated_at)
+                   VALUES(1,'["Designer"]','["Figma"]','2026-01-05','2026-01-05');
+                   INSERT INTO shortlist(job_id,catalog_version,saved_at)
+                   VALUES(209,'1','2026-01-05T00:00:00Z');
+                   INSERT INTO settings VALUES ('app',
+                    '{"syncAuto":true,"checkUpdates":true,"notifyReminders":true,"notifyNewMatches":true}',
+                    '2026-01-05T00:00:00Z');"#,
+            ).unwrap();
+        }
+        let archive = root.path().join("old.gmjbackup");
+        let snapshot = crate::backup::create_backup(&archived, &archive).unwrap();
+        assert_eq!(snapshot.manifest.user_schema_version, 1);
+        let current = root.path().join("user.sqlite");
+        let new = UserStore::for_test(current.clone());
+        new.set_setting("marker", &serde_json::json!("newer"))
+            .unwrap();
+        crate::backup::restore_backup(&archive, &current, &snapshot.manifest.database_sha256)
+            .unwrap();
+        for _ in 0..2 {
+            let db = new.connection().unwrap();
+            assert_eq!(
+                super::user_schema_version(&db).unwrap().as_deref(),
+                Some("2")
+            );
+            let n: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM applications WHERE job_id=209",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1);
+            assert_eq!(new.get_profile().unwrap().unwrap().skills, vec!["Figma"]);
+            let settings = crate::services::load_settings(&new);
+            assert!(
+                !settings.sync_auto
+                    && !settings.check_updates
+                    && !settings.notify_reminders
+                    && !settings.notify_new_matches
+            );
+        }
+        let previous = UserStore::for_test(current.with_extension("sqlite.before-restore"));
+        assert_eq!(
+            previous.get_setting("marker").unwrap(),
+            Some(serde_json::json!("newer"))
+        );
+    }
+
+    #[test]
     fn v1_database_with_data_migrates_to_v2_after_a_backup() {
         let directory = tempdir().expect("temporary directory should exist");
         let path = directory.path().join("user.sqlite");
@@ -1489,6 +1672,60 @@ mod tests {
         };
         assert_eq!(text(0), "message-1");
         assert_eq!(text(MAX_CONVERSATION_MESSAGES - 1), "message-500");
+    }
+
+    #[test]
+    fn foreign_file_is_not_initialized_or_rewritten() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("user.sqlite");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE unrelated (x); INSERT INTO unrelated VALUES (7)")
+            .unwrap();
+        drop(db);
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            UserStore::for_test(path.clone()).get_profile(),
+            Err(IpcError::UserDataUnavailable)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn concurrent_upgrade_protects_a_settings_only_profile_before_any_ddl() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("user.sqlite");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(super::USER_SCHEMA).unwrap();
+        db.execute_batch("INSERT INTO settings VALUES ('app','{}','2026-01-02T00:00:00Z')")
+            .unwrap();
+        drop(db);
+        let threads = (0..5)
+            .map(|_| {
+                let store = UserStore::for_test(path.clone());
+                std::thread::spawn(move || store.get_setting("app"))
+            })
+            .collect::<Vec<_>>();
+        for t in threads {
+            assert_eq!(t.join().unwrap().unwrap(), Some(serde_json::json!({})));
+        }
+        let snapshot =
+            rusqlite::Connection::open(dir.path().join(super::PRE_MIGRATION_BACKUP)).unwrap();
+        assert_eq!(
+            super::user_schema_version(&snapshot).unwrap().as_deref(),
+            Some("1")
+        );
+        assert!(!super::table_has_column(&snapshot, "profile", "headline").unwrap());
+        assert_eq!(
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .filter(|e| e
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("user.pre-v2-backup"))
+                .count(),
+            1
+        );
     }
 
     #[test]

@@ -16,8 +16,10 @@
         "title": "GiveMeJob!",
         "width": 1440,
         "height": 900,
-        "minWidth": 960,
-        "minHeight": 620,
+        "minWidth": 760,
+        "minHeight": 440,
+        "center": true,
+        "preventOverflow": true,
         "decorations": false,
         "resizable": true
       }
@@ -35,7 +37,18 @@
       "icons/128x128@2x.png",
       "icons/icon.ico"
     ],
-    "resources": ["resources/*"],
+    "resources": ["resources/THIRD-PARTY-NOTICES.txt"],
+    "useLocalToolsDir": true,
+    "windows": {
+      "allowDowngrades": false,
+      "webviewInstallMode": { "type": "downloadBootstrapper", "silent": false },
+      "nsis": {
+        "installMode": "currentUser",
+        "compression": "zlib",
+        "installerIcon": "icons/icon.ico",
+        "languages": ["English", "Russian"]
+      }
+    },
     "category": "Productivity",
     "shortDescription": "Offline Windows job search with explainable matching",
     "longDescription": "An offline-first Windows job catalog with local search, a candidate profile, explainable matching and the optional Emmy AI assistant."

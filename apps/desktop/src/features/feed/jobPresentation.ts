@@ -113,7 +113,19 @@ export function formatSalaryRange(
 }
 
 export function normalizeJobTitle(title: string): string {
-  const withoutSourceSuffix = title.split(/\s*(?:\/\s*){2,}/u, 1)[0] ?? title;
+  // Some boards send entity-encoded titles. Decode text only, never source markup.
+  const plain = title.replace(/&(?:amp|quot|apos|nbsp|#[0-9]{1,7}|#x[0-9a-f]{1,6});/gi, (entity) => {
+    const code = entity.slice(1, -1).toLowerCase();
+    if (code === "amp") return "&";
+    if (code === "quot") return '"';
+    if (code === "apos") return "'";
+    if (code === "nbsp") return " ";
+    const point = code.startsWith("#x") ? parseInt(code.slice(2), 16) : parseInt(code.slice(1), 10);
+    return point >= 32 && point <= 0x10ffff && (point < 0xd800 || point > 0xdfff)
+      ? String.fromCodePoint(point)
+      : entity;
+  });
+  const withoutSourceSuffix = plain.split(/\s*(?:\/\s*){2,}/u, 1)[0] ?? title;
   return withoutSourceSuffix
     .trim()
     .replace(/\s*\/{1,}\s*/g, " / ")

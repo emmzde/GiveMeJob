@@ -1,9 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState, type CSSProperties } from "react";
-import { CheckCircle2, CircleAlert, FileUp, Trash2 } from "lucide-react";
+import { CheckCircle2, CircleAlert, FileText, FileUp, FileUser, LockKeyhole, Sparkles, Trash2 } from "lucide-react";
 import { useAppUiStore } from "@/app/store/appUiStore";
 import { toast } from "@/app/store/toastStore";
 import { Button } from "@/components/ui/button";
+import { Segmented } from "@/components/ui/controls";
 import { ResourceState } from "@/components/ui/resource";
 import { Dialog } from "@/components/ui/dialog";
 import { careerApi, careerKeys, type ParsedResume } from "@/lib/career";
@@ -15,20 +16,7 @@ import { remoteModeLabels, seniorityLabels } from "@/features/feed/searchLabels"
 import { profileFieldErrors, type ProfileFieldErrors } from "./profileValidation";
 import { useAction } from "@/lib/useAction";
 import { tauriAdapter } from "@/lib/tauri/adapter";
-
-function values(raw: string) {
-  return raw
-    .split(/[,;\n]/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
-function merge(raw: string, items: string[], limit: number) {
-  const all = [...values(raw), ...items];
-  return all
-    .filter((s, i) => all.findIndex((x) => x.toLowerCase() === s.toLowerCase()) === i)
-    .slice(0, limit)
-    .join(", ");
-}
+import { listValues as values, mergeProfileList, resumeCopy, resumeWarning } from "./resumeReview";
 
 function ProfileForm({ initial, parsed }: { initial: UserProfile | null; parsed?: ParsedResume }) {
   const [roles, setRoles] = useState(initial?.preferredRoles.join(", ") ?? "");
@@ -38,6 +26,10 @@ function ProfileForm({ initial, parsed }: { initial: UserProfile | null; parsed?
   const [level, setLevel] = useState<string>(initial?.seniority ?? "");
   const [errors, setErrors] = useState<ProfileFieldErrors>({});
   const [search, setSearch] = useState("");
+  const [skipped, setSkipped] = useState(false);
+  const words = resumeCopy();
+  const addedSkills = new Set(values(skills).map((skill) => skill.toLowerCase()));
+  const suggestedLanguages = parsed?.languages.filter((item) => !addedSkills.has(item.toLowerCase())) ?? [];
   const suggestions = useQuery({
     queryKey: ["catalog", "profile-skills", search],
     queryFn: () => autocompleteSkills(search, 8),
@@ -47,28 +39,29 @@ function ProfileForm({ initial, parsed }: { initial: UserProfile | null; parsed?
   const save = useMutation({
     mutationFn: saveProfile,
     onSuccess: (profile) => {
+      setSkipped(false);
       cache.setQueryData(profileQueryKey, profile);
       void cache.invalidateQueries({ queryKey: ["career"] });
       toast(t("profileSaved"), { tone: "good" });
     },
   });
   function apply(p: ParsedResume) {
-    setSkills(
-      merge(
-        skills,
-        p.skills.map((s) => s.name),
-        80,
-      ),
-    );
-    setRoles(merge(roles, p.roles, 5));
-    setHeadline(p.headline?.slice(0, 160) ?? headline);
-    setYears(p.totalExperienceYears?.toString() ?? years);
-    setLevel(p.seniority ?? level);
+    const skillList = mergeProfileList(skills, p.skills.map((skill) => skill.name), 80);
+    const roleList = mergeProfileList(roles, p.roles, 5);
+    setSkills(skillList.text);
+    setRoles(roleList.text);
+    setSkipped(skillList.skipped || roleList.skipped);
+    setSearch("");
+    if (!headline.trim()) setHeadline(p.headline?.slice(0, 160) ?? "");
+    if (!years && p.totalExperienceYears != null && p.totalExperienceYears <= 70) {
+      setYears(p.totalExperienceYears.toString());
+    }
+    if (!level) setLevel(p.seniority ?? "");
     toast(t("reviewBeforeSave"));
   }
   return (
     <form
-      className="panel p-5 grid gap-4"
+      className="profile-form panel p-5 grid gap-4"
       onSubmit={(e) => {
         e.preventDefault();
         const data = new FormData(e.currentTarget);
@@ -100,6 +93,8 @@ function ProfileForm({ initial, parsed }: { initial: UserProfile | null; parsed?
           </Button>
         )}
       </div>
+      {parsed && <p className="m-0 field-hint">{words.transfer}</p>}
+      {skipped && <p className="callout callout-warn" role="status">{words.overflow}</p>}
       <label className="field">
         {t("headline")}
         <input className="input" value={headline} onChange={(e) => setHeadline(e.target.value)} maxLength={160} />
@@ -141,7 +136,10 @@ function ProfileForm({ initial, parsed }: { initial: UserProfile | null; parsed?
               size="sm"
               key={s.canonicalName}
               onClick={() => {
-                setSkills(merge(skills.slice(0, skills.length - search.length), [s.canonicalName], 80) + ", ");
+                const list = mergeProfileList(skills.slice(0, skills.length - search.length), [s.canonicalName], 80);
+                setSkipped(list.skipped);
+                if (list.skipped) return;
+                setSkills(list.text + ", ");
                 setSearch("");
               }}
             >
@@ -150,6 +148,29 @@ function ProfileForm({ initial, parsed }: { initial: UserProfile | null; parsed?
           ))}
         </div>
       ) : null}
+      {suggestedLanguages.length > 0 && (
+        <div className="grid gap-1.5">
+          <span className="field-hint">{words.languages}</span>
+          <div className="chips">
+            {suggestedLanguages.map((item) => (
+              <Button
+                type="button"
+                size="sm"
+                key={item}
+                aria-label={words.languageAction(item)}
+                onClick={() => {
+                  const list = mergeProfileList(skills, [item], 80);
+                  setSkipped(list.skipped);
+                  setSkills(list.text);
+                  setSearch("");
+                }}
+              >
+                + {item}
+              </Button>
+            ))}
+          </div>
+        </div>
+      )}
       <div className="grid grid-cols-2 gap-3">
         <label className="field">
           {t("seniority")}
@@ -229,6 +250,7 @@ export function ProfileScreen() {
   const resume = useQuery({ queryKey: careerKeys.resume, queryFn: careerApi.getResume });
   const checks = useQuery({ queryKey: careerKeys.analysis, queryFn: careerApi.resumeAnalysis });
   const [remove, setRemove] = useState<string | null>(null);
+  const [reviewMode, setReviewMode] = useState<"all" | "issues">();
   const action = useAction("career");
   const open = useAppUiStore((s) => s.openStudio);
   const cache = useQueryClient();
@@ -274,11 +296,19 @@ export function ProfileScreen() {
     };
   }, [load, isPending]);
   const p = resume.data?.parsed;
+  const criteria = checks.data?.checks ?? [];
+  const issues = criteria.filter((check) => check.status !== "pass");
+  const passed = criteria.length - issues.length;
+  const filterIssues = reviewMode === "issues" && issues.length > 0;
   return (
-    <section className="screen">
+    <section className="screen profile-screen">
       <header className="screen-header">
+        <FileUser size={18} aria-hidden />
         <h1 className="screen-title">{t("navProfile")}</h1>
-        <span className="screen-subtitle">{t("profilePrivacy")}</span>
+        <span className="screen-subtitle">
+          <LockKeyhole size={13} aria-hidden />
+          {t("profilePrivacy")}
+        </span>
       </header>
       <div className="screen-body screen-pad">
         <div className="screen-wide split-content">
@@ -286,68 +316,116 @@ export function ProfileScreen() {
             <ResourceState queries={[profile]} />
             {profile.data !== undefined && <ProfileForm initial={profile.data} parsed={p} />}
           </div>
-          <div className="grid gap-4 min-w-0">
-            <button
-              type="button"
-              className="dropzone"
-              data-active={drag}
-              disabled={isPending}
-              onClick={() => load(undefined)}
-            >
-              <FileUp />
-              <strong>{t(isPending ? "loading" : "importResume")}</strong>
-              <span className="muted">{t("dropResume")}</span>
-            </button>
-            {isError && (
-              <p role="alert" className="callout callout-bad">
-                {t("importError")}
-              </p>
-            )}
-            <ResourceState queries={[list, resume, checks]} />
-            {list.data?.map((r) => (
-              <div key={r.id} className="flex items-center gap-2">
-                <span className="truncate flex-1" title={r.fileName}>
-                  {r.fileName}
-                </span>
-                <span className="faint">{formatDate(r.importedAt)}</span>
-                {r.isPrimary ? (
-                  <span className="badge badge-good">{t("primary")}</span>
-                ) : (
+          <div className="resume-stack grid gap-4 min-w-0">
+            <div className="panel resume-files">
+              <button
+                type="button"
+                className="dropzone"
+                data-active={drag}
+                disabled={isPending}
+                onClick={() => load(undefined)}
+              >
+                <FileUp aria-hidden />
+                <strong>{t(isPending ? "loading" : "importResume")}</strong>
+                <span className="muted">{t("dropResume")}</span>
+                <span className="field-hint">{resumeCopy().size}</span>
+              </button>
+              {(list.data?.length ?? 0) >= 10 && (
+                <p className="callout callout-warn">{resumeCopy().replace}</p>
+              )}
+              {isError && (
+                <p role="alert" className="callout callout-bad">
+                  {t("importError")} {resumeCopy().rejected}
+                </p>
+              )}
+              <ResourceState queries={[list, resume, checks]} />
+              {list.data?.map((r) => (
+                <div key={r.id} className="file-row">
+                  <FileText size={18} aria-hidden />
+                  <span className="resume-file-name">
+                    <strong className="truncate" title={r.fileName}>{r.fileName}</strong>
+                    <span className="faint">{formatDate(r.importedAt)}</span>
+                  </span>
+                  {r.isPrimary ? (
+                    <span className="badge badge-good">{t("primary")}</span>
+                  ) : (
+                    <Button
+                      size="sm"
+                      disabled={action.busy}
+                      onClick={() => action.run(() => careerApi.setPrimaryResume(r.id))}
+                    >
+                      {t("makePrimary")}
+                    </Button>
+                  )}
                   <Button
                     size="sm"
-                    disabled={action.busy}
-                    onClick={() => action.run(() => careerApi.setPrimaryResume(r.id))}
+                    icon
+                    variant="ghost"
+                    aria-label={t("delete") + " " + r.fileName}
+                    onClick={() => setRemove(r.id)}
                   >
-                    {t("makePrimary")}
+                    <Trash2 />
                   </Button>
+                </div>
+              ))}
+            </div>
+            {checks.data && (
+              <div className="resume-review panel p-5">
+                <div className="review-head flex gap-3 items-center">
+                  <div className="score-ring" style={{ "--value": checks.data.score } as CSSProperties}>
+                    <span>{checks.data.score}</span>
+                  </div>
+                  <div className="grid gap-1">
+                    <h2 className="section-title">{t("offlineReview")}</h2>
+                    {criteria.length > 0 && (
+                      <span className="muted">
+                        {t("passed")} {passed} / {criteria.length}
+                      </span>
+                    )}
+                  </div>
+                  <Button className="ml-auto" variant="emmy" onClick={() => open("review")}>
+                    <Sparkles aria-hidden />
+                    {t("studioReview")}
+                  </Button>
+                </div>
+                {issues.length > 0 && passed > 0 && (
+                  <Segmented<"all" | "issues">
+                    className="review-filter"
+                    label={t("offlineReview")}
+                    value={filterIssues ? "issues" : "all"}
+                    options={[
+                      { value: "all", label: t("allChecks") },
+                      { value: "issues", label: t("needsWork") + " · " + issues.length },
+                    ]}
+                    onChange={setReviewMode}
+                  />
                 )}
-                <Button
-                  size="sm"
-                  icon
-                  variant="ghost"
-                  aria-label={t("delete") + " " + r.fileName}
-                  onClick={() => setRemove(r.id)}
-                >
-                  <Trash2 />
-                </Button>
+                {criteria.length > 0 && (
+                  <div className="review-results" key={String(filterIssues)} data-handoff={!!reviewMode}>
+                    {(filterIssues ? issues : criteria).map((c) => (
+                      <div key={c.code} className="check-row" data-status={c.status}>
+                        {c.status === "pass" ? (
+                          <CheckCircle2 aria-label={t("passed")} />
+                        ) : (
+                          <CircleAlert aria-label={t("needsWork")} />
+                        )}{" "}
+                        {t(c.code as MessageKey) ?? c.code}
+                        <span className="ml-auto tabular">{c.value}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
-            ))}
+            )}
             {p && (
-              <article className="panel p-5 grid gap-3">
+              <article className="parsed-resume panel p-5 grid gap-3">
                 <h2 className="section-title">{p.headline || t("resume")}</h2>
                 {p.warnings.map((w) => (
                   <p key={w} className="callout callout-warn">
-                    {t(w as MessageKey) ?? w}
+                    {resumeWarning(w)}
                   </p>
                 ))}
-                <div className="chips">
-                  {p.skills.map((s) => (
-                    <span className="chip" key={s.name}>
-                      {s.name} ×{s.mentions}
-                    </span>
-                  ))}
-                </div>
-                <p>
+                <p className="resume-summary">
                   {[
                     p.seniority && seniorityLabels[p.seniority],
                     p.totalExperienceYears != null ? t("years") + " " + p.totalExperienceYears : null,
@@ -356,46 +434,45 @@ export function ProfileScreen() {
                     .filter(Boolean)
                     .join(" · ")}
                 </p>
-                {p.experience.map((x, i) => (
-                  <div key={i}>
-                    <strong>{[x.title, x.company].filter(Boolean).join(" · ")}</strong>{" "}
-                    <span className="muted">
-                      {x.start} – {x.current ? t("present") : x.end}
-                    </span>
-                  </div>
-                ))}
-                {p.education.map((x, i) => (
-                  <p key={i}>{[x.institution, x.degree ?? x.level, x.year].filter(Boolean).join(" · ")}</p>
-                ))}
+                {p.skills.length > 0 && (
+                  <section>
+                    <h3>{t("skills")}</h3>
+                    <div className="chips">
+                      {p.skills.map((s) => (
+                        <span className="chip" key={s.name}>
+                          {s.name} <span className="mentions">×{s.mentions}</span>
+                        </span>
+                      ))}
+                    </div>
+                  </section>
+                )}
+                {p.experience.length > 0 && (
+                  <section>
+                    <h3>{t("experience")}</h3>
+                    <p className="field-hint">{resumeCopy().years}</p>
+                    {p.experience.map((x, i) => (
+                      <div key={i} className="resume-position">
+                        <strong>{[x.title, x.company].filter(Boolean).join(" · ")}</strong>
+                        <span className="muted">
+                          {[x.start, x.current ? t("present") : x.end].filter(Boolean).join(" – ")}
+                        </span>
+                      </div>
+                    ))}
+                  </section>
+                )}
+                {p.education.length > 0 && (
+                  <section>
+                    <h3>{t("education")}</h3>
+                    {p.education.map((x, i) => (
+                      <p key={i}>{[...new Set([x.institution, x.degree ?? x.level, x.year].filter(Boolean))].join(" · ")}</p>
+                    ))}
+                  </section>
+                )}
                 <details>
                   <summary>{t("extracted")}</summary>
                   <p className="whitespace-pre-wrap mt-3">{resume.data?.text}</p>
                 </details>
               </article>
-            )}
-            {checks.data && (
-              <div className="panel p-5">
-                <div className="flex gap-3 items-center">
-                  <div className="score-ring" style={{ "--value": checks.data.score } as CSSProperties}>
-                    <span>{checks.data.score}</span>
-                  </div>
-                  <h2 className="section-title">{t("offlineReview")}</h2>
-                </div>
-                {checks.data.checks.map((c) => (
-                  <div key={c.code} className="check-row" data-status={c.status}>
-                    {c.status === "pass" ? (
-                      <CheckCircle2 aria-label={t("passed")} />
-                    ) : (
-                      <CircleAlert aria-label={t("needsWork")} />
-                    )}{" "}
-                    {t(c.code as MessageKey) ?? c.code}
-                    <span className="ml-auto tabular">{c.value}</span>
-                  </div>
-                ))}
-                <Button variant="emmy" onClick={() => open("review")}>
-                  {t("studioReview")}
-                </Button>
-              </div>
             )}
           </div>
         </div>

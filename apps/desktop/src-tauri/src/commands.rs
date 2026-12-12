@@ -31,7 +31,7 @@ use crate::{
         dto::{JobDetail, JobId, JobSummary},
         get_job_detail,
     },
-    services::{load_settings, save_settings, AppSettings, Services, SourceInfo, SyncStatus},
+    services::{read_settings, save_settings, AppSettings, Services, SourceInfo, SyncStatus},
     timeutil::{now_rfc3339, now_unix},
     updates::UpdateInfo,
     user::{UserProfile, UserStore},
@@ -116,17 +116,31 @@ fn file_size(path: &Path) -> u64 {
 #[tauri::command]
 pub(crate) async fn app_settings(user: State<'_, UserStore>) -> Result<AppSettings, IpcError> {
     let store = user.inner().clone();
-    blocking(move || Ok(load_settings(&store))).await
+    blocking(move || read_settings(&store)).await
 }
 
 #[tauri::command]
 pub(crate) async fn save_app_settings(
     request: Value,
     user: State<'_, UserStore>,
+    services: State<'_, Services>,
+    catalog: State<'_, CatalogManager>,
 ) -> Result<AppSettings, IpcError> {
     let settings: AppSettings = parse(request)?;
     let store = user.inner().clone();
-    blocking(move || save_settings(&store, &settings)).await
+    let (saved, first_sync) = blocking(move || {
+        let old = read_settings(&store)?;
+        let first_sync =
+            !old.onboarding_completed && settings.onboarding_completed && settings.sync_auto;
+        save_settings(&store, &settings).map(|saved| (saved, first_sync))
+    })
+    .await?;
+    // Trigger only after consent has been saved. A still-building catalog is
+    // picked up by the normal scheduler when it becomes available.
+    if first_sync && catalog.available_catalog().is_ok() {
+        services.start_sync("auto");
+    }
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -170,9 +184,16 @@ pub(crate) fn sync_status(services: State<'_, Services>) -> SyncStatus {
 }
 
 #[tauri::command]
-pub(crate) fn sync_start(services: State<'_, Services>) -> SyncStatus {
-    services.start_sync("manual");
-    services.status()
+pub(crate) fn sync_start(
+    services: State<'_, Services>,
+    source_ids: Option<Vec<String>>,
+) -> Result<SyncStatus, IpcError> {
+    if let Some(ids) = source_ids {
+        services.start_selected_sync(ids)?;
+    } else {
+        services.start_sync("manual");
+    }
+    Ok(services.status())
 }
 
 #[tauri::command]
@@ -605,7 +626,7 @@ pub(crate) async fn export_interviews_ics(
     };
     let content = workspace::interviews_ics(&interviews);
     let target = path.clone();
-    blocking(move || std::fs::write(&target, content).map_err(|_| IpcError::DiskFull)).await?;
+    blocking(move || backup::write_export(&target, &content, "ics")).await?;
     Ok(Some(path.display().to_string()))
 }
 
@@ -1166,10 +1187,59 @@ struct InterviewStartRequest {
 #[serde(rename_all = "camelCase")]
 struct InterviewSessionContent {
     job_id: String,
+    // Older sessions are still readable. Their local ID alone is not proof
+    // of provenance: a restored library can reuse the same numeric ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_url: Option<String>,
     language: Language,
     questions: Vec<Value>,
     answers: Vec<Value>,
     provenance: Value,
+}
+
+impl InterviewSessionContent {
+    fn check_origin(
+        &self,
+        document_job_id: Option<&str>,
+        current_id: &str,
+        source: &str,
+        source_url: &str,
+    ) -> Result<(), LlmError> {
+        if document_job_id != Some(current_id)
+            || self.job_id != current_id
+            || self.source.as_deref() != Some(source)
+            || source_url.trim().is_empty()
+            || self.source_url.as_deref() != Some(source_url)
+        {
+            return Err(LlmError::SourceRestricted);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn interview_origin_archives_legacy_sessions_and_rejects_reused_ids() {
+    let legacy = json!({
+        "jobId":"7", "language":"en", "questions":[],
+        "answers":[{"answer":"my notes"}], "provenance":{}
+    });
+    let mut data: InterviewSessionContent = serde_json::from_value(legacy.clone()).unwrap();
+    let url = "https://example.test/original";
+    let denied = Err(LlmError::SourceRestricted);
+    assert_eq!(data.check_origin(Some("7"), "7", "jobicy", url), denied);
+    assert_eq!(serde_json::to_value(&data).unwrap(), legacy);
+    data.source = Some("jobicy".into());
+    data.source_url = Some(url.into());
+    assert_eq!(data.check_origin(Some("7"), "7", "jobicy", url), Ok(()));
+    assert_eq!(data.check_origin(Some("8"), "7", "jobicy", url), denied);
+    assert_eq!(data.check_origin(Some("7"), "8", "jobicy", url), denied);
+    assert_eq!(data.check_origin(Some("7"), "7", "jobtech", url), denied);
+    assert_eq!(
+        data.check_origin(Some("7"), "7", "jobicy", "https://example.test/another"),
+        denied
+    );
 }
 
 #[derive(Serialize)]
@@ -1201,6 +1271,8 @@ pub(crate) async fn studio_start_interview(
     .await?;
     let content = InterviewSessionContent {
         job_id: request.job_id.as_str().to_owned(),
+        source: Some(job.source.clone()),
+        source_url: Some(job.source_url.clone()),
         language: request.language,
         questions: questions
             .iter()
@@ -1270,6 +1342,12 @@ pub(crate) async fn studio_answer_question(
     let job = blocking(move || get_job_detail(&library_connection(&catalog)?, &job_id))
         .await
         .map_err(local)?;
+    content.check_origin(
+        document.summary.job_id.as_deref(),
+        job.id.as_str(),
+        &job.source,
+        &job.source_url,
+    )?;
     let feedback = studio::evaluate_answer(
         router(emmy.inner())?,
         content.language,
@@ -1440,20 +1518,34 @@ struct RestoreRequest {
     path: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ApprovedBackup {
+    path: String,
+    expected_sha256: String,
+}
+
 #[tauri::command]
 pub(crate) async fn restore_backup(
     request: Value,
     user: State<'_, UserStore>,
+    services: State<'_, Services>,
 ) -> Result<BackupManifest, IpcError> {
-    let request: RestoreRequest = parse(request)?;
+    let request: ApprovedBackup = parse(request)?;
     let path = PathBuf::from(request.path);
+    if services.status().running {
+        return Err(IpcError::CatalogBusy);
+    }
     if !path.is_absolute()
-        || path.extension().and_then(|value| value.to_str()) != Some(backup::BACKUP_EXTENSION)
+        || !path
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(backup::BACKUP_EXTENSION))
     {
         return Err(IpcError::InvalidQuery);
     }
     let target = user_db(user.inner())?;
-    blocking(move || backup::restore_backup(&path, &target)).await
+    blocking(move || backup::restore_backup(&path, &target, &request.expected_sha256)).await
 }
 
 #[tauri::command]
@@ -1511,7 +1603,7 @@ pub(crate) async fn export_data(
         return Ok(None);
     };
     let target = path.clone();
-    blocking(move || std::fs::write(&target, content).map_err(|_| IpcError::DiskFull)).await?;
+    blocking(move || backup::write_export(&target, &content, extension)).await?;
     Ok(Some(path.display().to_string()))
 }
 

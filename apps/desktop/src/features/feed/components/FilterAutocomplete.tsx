@@ -34,7 +34,7 @@ function SuggestionContent({ suggestion }: { suggestion: FilterSuggestion }) {
   return (
     <>
       <span className="min-w-0 truncate">{suggestion.label}</span>
-      <span className="ml-auto shrink-0 text-[10px] text-[var(--text-secondary)]">
+      <span className="ml-auto shrink-0 text-xs text-[var(--text-secondary)]">
         {suggestion.secondaryLabel ? `${suggestion.secondaryLabel} · ` : ""}
         {formatCount(suggestion.count)}
       </span>
@@ -62,6 +62,9 @@ export function SuggestionList({ activeIndex, id, onSelect, suggestions }: Sugge
   });
 
   useEffect(() => {
+    if (suggestions.length <= VIRTUALIZATION_THRESHOLD && activeIndex >= 0) {
+      scrollRef.current?.children[activeIndex]?.scrollIntoView?.({ block: "nearest" });
+    }
     if (suggestions.length > VIRTUALIZATION_THRESHOLD && activeIndex >= 0) {
       virtualizer.scrollToIndex(activeIndex, { align: "auto" });
     }
@@ -89,7 +92,7 @@ export function SuggestionList({ activeIndex, id, onSelect, suggestions }: Sugge
 
   if (suggestions.length <= VIRTUALIZATION_THRESHOLD) {
     return (
-      <div className="max-h-56 overflow-y-auto py-1" id={id} role="listbox">
+      <div className="max-h-56 overflow-y-auto py-1" id={id} ref={scrollRef} role="listbox">
         {suggestions.map(renderOption)}
       </div>
     );
@@ -140,7 +143,7 @@ export function FilterAutocomplete({
   function select(suggestion: FilterSuggestion): void {
     onSelect(suggestion);
     setActiveIndex(-1);
-    setIsOpen(false);
+    setIsOpen(true);
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLInputElement>): void {
@@ -211,7 +214,7 @@ export function FilterAutocomplete({
         />
       </label>
       {showPopup ? (
-        <div className="absolute z-20 mt-1 w-full overflow-hidden rounded-[var(--r-2)] border border-[var(--line)] bg-[var(--raised)] shadow-[var(--shadow-pop)]">
+        <div className="mt-1 w-full overflow-hidden border-t border-[var(--line)]">
           {isLoading ? (
             <p className="px-2 py-2 text-xs text-[var(--text-secondary)]" role="status">
               {t("suggestionsLoading")}
@@ -223,7 +226,7 @@ export function FilterAutocomplete({
           ) : (
             <>
               {trimmedQuery.length === 0 ? (
-                <p className="border-b border-[var(--line)] px-2 py-1.5 text-[10px] font-medium uppercase tracking-wide text-[var(--text-secondary)]">
+                <p className="border-b border-[var(--line)] px-2 py-1.5 text-xs font-medium text-[var(--text-secondary)]">
                   {t("popularSuggestions")}
                 </p>
               ) : null}

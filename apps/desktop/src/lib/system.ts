@@ -2,16 +2,19 @@ import { z } from "zod";
 
 import { call, listenTo, nullSchema } from "@/lib/ipc";
 
+export const SYNC_INTERVALS = [1, 3, 6, 12, 24, 48] as const;
+export const SYNC_MINUTE_INTERVALS = [15, 30] as const;
+
 export const appSettingsSchema = z.object({
   onboardingCompleted: z.boolean(),
   syncAuto: z.boolean(),
-  syncIntervalHours: z.number().int(),
+  syncIntervalHours: z.number().int().refine((hours) => SYNC_INTERVALS.some((option) => option === hours)),
+  syncIntervalMinutes: z.union([z.literal(15), z.literal(30)]).nullable().optional(),
   notifyNewMatches: z.boolean(),
   notifyReminders: z.boolean(),
   checkUpdates: z.boolean(),
   autoBackup: z.boolean(),
 });
-export const SYNC_INTERVALS = [3, 6, 12, 24, 48] as const;
 
 const countsSchema = z.object({ added: z.number(), updated: z.number(), closed: z.number() });
 export const syncProgressSchema = z.object({
@@ -50,10 +53,19 @@ export const sourceSchema = z.object({
   enabled: z.boolean(),
   origin: z.enum(["builtin", "seed", "user"]),
   lastSuccessAt: z.string().nullable(),
+  lastAttemptAt: z.string().nullable().optional(),
   lastError: z.string().nullable(),
   lastAdded: z.number(),
   lastClosed: z.number(),
   openJobs: z.number(),
+  // The latest attempt and the last successful batch are distinct. Older
+  // profiles / bridges don't have batch metrics; absence is not a zero.
+  activeJobs: z.number().int().nonnegative().optional(),
+  staleJobs: z.number().int().nonnegative().optional(),
+  lastFetched: z.number().int().nonnegative().nullable().optional(),
+  lastUpdated: z.number().int().nonnegative().optional(),
+  nextEligibleAt: z.string().nullable().optional(),
+  coverage: z.enum(["sample", "window", "board"]).nullable().optional(),
 });
 const backupManifestSchema = z.object({
   format: z.string(),
@@ -101,6 +113,7 @@ export const defaultAppSettings: AppSettings = {
   onboardingCompleted: false,
   syncAuto: false,
   syncIntervalHours: 6,
+  syncIntervalMinutes: null,
   notifyNewMatches: true,
   notifyReminders: true,
   checkUpdates: false,
@@ -125,6 +138,7 @@ export const systemApi = {
   openDataFolder: () => call("open_data_folder", nullSchema),
   syncStatus: () => call("sync_status", syncStatusSchema, undefined, offlineSyncStatus),
   syncStart: () => call("sync_start", syncStatusSchema),
+  syncSource: (id: string) => call("sync_start", syncStatusSchema, { sourceIds: [id] }),
   syncCancel: () => call("sync_cancel", nullSchema),
   listSources: () => call("list_sources", z.array(sourceSchema), undefined, () => []),
   setSourcesEnabled: (ids: string[], enabled: boolean) =>
@@ -134,7 +148,10 @@ export const systemApi = {
   createBackup: () => call("create_backup", backupFileSchema.nullable()),
   listBackups: () => call("list_backups", z.array(backupFileSchema), undefined, () => []),
   pickBackup: () => call("pick_backup", backupFileSchema.nullable()),
-  restoreBackup: (path: string) => call("restore_backup", backupManifestSchema, { request: { path } }),
+  restoreBackup: (file: BackupFile) =>
+    call("restore_backup", backupManifestSchema, {
+      request: { path: file.path, expectedSha256: file.manifest.databaseSha256 },
+    }),
   revealBackup: (path: string) => call("reveal_backup", nullSchema, { request: { path } }),
   exportData: (format: "json" | "csv") => call("export_data", z.string().nullable(), { request: { format } }),
   checkForUpdates: () => call("check_for_updates", updateInfoSchema),

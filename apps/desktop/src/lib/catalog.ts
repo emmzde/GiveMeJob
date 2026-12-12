@@ -7,7 +7,8 @@ import { t } from "@/lib/i18n";
 const MAX_CURSOR_LENGTH = 2_048;
 const MAX_FILTER_VALUE_LENGTH = 100;
 const MAX_JOB_DESCRIPTION_LENGTH = 64_000;
-const MAX_QUERY_LENGTH = 200;
+export const MAX_QUERY_LENGTH = 200;
+export const SEARCH_PAGE_SIZE = 40;
 
 function hasAtMostUnicodeScalars(value: string, maximum: number): boolean {
   return Array.from(value).length <= maximum;
@@ -55,12 +56,11 @@ export const employmentTypeSchema = z.enum([
 export const searchSortSchema = z.enum(["relevance", "newest", "salary"]);
 export const freshnessSchema = z.enum(["open", "active", "all"]);
 export const jobStatusSchema = z.enum(["active", "stale", "closed"]);
-export const jobIdSchema = z.string().regex(/^[1-9]\d*$/).brand<"JobId">();
-export const searchCursorSchema = z
+export const jobIdSchema = z
   .string()
-  .min(1)
-  .max(MAX_CURSOR_LENGTH)
-  .brand<"SearchCursor">();
+  .regex(/^[1-9]\d*$/)
+  .brand<"JobId">();
+export const searchCursorSchema = z.string().min(1).max(MAX_CURSOR_LENGTH).brand<"SearchCursor">();
 
 export const autocompleteRequestSchema = z
   .object({
@@ -103,14 +103,7 @@ export const searchQuerySchema = z
   })
   .strict();
 
-const catalogStatusKindSchema = z.enum([
-  "initializing",
-  "verifying",
-  "ready",
-  "missing",
-  "recovering",
-  "error",
-]);
+const catalogStatusKindSchema = z.enum(["initializing", "verifying", "ready", "missing", "recovering", "error"]);
 const catalogStageSchema = z.enum([
   "starting",
   "checking_seal",
@@ -188,11 +181,9 @@ export const jobSearchPageSchema = z
 
 export const jobDetailSchema = jobSummarySchema
   .extend({
-    description: z
-      .string()
-      .refine((value) => hasAtMostUnicodeScalars(value, MAX_JOB_DESCRIPTION_LENGTH), {
-        message: `Must contain at most ${MAX_JOB_DESCRIPTION_LENGTH} Unicode characters`,
-      }),
+    description: z.string().refine((value) => hasAtMostUnicodeScalars(value, MAX_JOB_DESCRIPTION_LENGTH), {
+      message: `Must contain at most ${MAX_JOB_DESCRIPTION_LENGTH} Unicode characters`,
+    }),
     skills: z.array(boundedTrimmedString(MAX_FILTER_VALUE_LENGTH)).max(100),
     employmentType: employmentTypeSchema.nullable(),
     salaryUsdYear: finiteNonnegativeSchema.nullable(),
@@ -225,11 +216,7 @@ const sourceFacetSchema = z
 export const filterOptionsSchema = z
   .object({
     sources: z.array(sourceFacetSchema).max(20),
-    remoteModes: z.tuple([
-      z.literal("remote"),
-      z.literal("hybrid"),
-      z.literal("onsite"),
-    ]),
+    remoteModes: z.tuple([z.literal("remote"), z.literal("hybrid"), z.literal("onsite")]),
     seniorities: z.tuple([
       z.literal("intern"),
       z.literal("junior"),
@@ -279,21 +266,18 @@ export const searchFacetsSchema = z
   })
   .strict();
 
-export const ipcErrorSchema = z.discriminatedUnion(
-  "code",
-  [
-    z.object({ code: z.literal("catalog_missing") }).strict(),
-    z.object({ code: z.literal("catalog_corrupt") }).strict(),
-    z.object({ code: z.literal("catalog_busy") }).strict(),
-    z.object({ code: z.literal("disk_full") }).strict(),
-    z.object({ code: z.literal("invalid_query") }).strict(),
-    z.object({ code: z.literal("not_found") }).strict(),
-    z.object({ code: z.literal("open_failed") }).strict(),
-    z.object({ code: z.literal("recovery_failed") }).strict(),
-    z.object({ code: z.literal("user_data_unavailable") }).strict(),
-    z.object({ code: z.literal("internal") }).strict(),
-  ],
-);
+export const ipcErrorSchema = z.discriminatedUnion("code", [
+  z.object({ code: z.literal("catalog_missing") }).strict(),
+  z.object({ code: z.literal("catalog_corrupt") }).strict(),
+  z.object({ code: z.literal("catalog_busy") }).strict(),
+  z.object({ code: z.literal("disk_full") }).strict(),
+  z.object({ code: z.literal("invalid_query") }).strict(),
+  z.object({ code: z.literal("not_found") }).strict(),
+  z.object({ code: z.literal("open_failed") }).strict(),
+  z.object({ code: z.literal("recovery_failed") }).strict(),
+  z.object({ code: z.literal("user_data_unavailable") }).strict(),
+  z.object({ code: z.literal("internal") }).strict(),
+]);
 
 export type CatalogStatus = z.infer<typeof catalogStatusSchema>;
 export type EmploymentType = z.infer<typeof employmentTypeSchema>;
@@ -326,7 +310,7 @@ const defaultSearchQuery: SearchQuery = {
   salaryKnownOnly: false,
   sources: [],
   sort: "relevance",
-  limit: 40,
+  limit: SEARCH_PAGE_SIZE,
   freshness: "open",
 };
 
@@ -346,6 +330,7 @@ interface CatalogApi {
   searchLocalJobs(input: SearchQuery): Promise<JobSearchPage>;
   getLocalJob(input: JobId): Promise<JobDetail>;
   openOriginalJob(input: JobId): Promise<void>;
+  openApplication(input: JobId): Promise<void>;
   getSearchFacets(): Promise<SearchFacets>;
   getFilterOptions(): Promise<FilterOptions>;
   autocompleteSkills(query: string, limit?: number): Promise<SkillSuggestion[]>;
@@ -353,11 +338,7 @@ interface CatalogApi {
 }
 
 export function createCatalogApi(adapter: TauriAdapter): CatalogApi {
-  async function invokeValidated<T>(
-    command: string,
-    schema: z.ZodType<T>,
-    args?: Record<string, unknown>,
-  ): Promise<T> {
+  async function invokeValidated<T>(command: string, schema: z.ZodType<T>, args?: Record<string, unknown>): Promise<T> {
     try {
       return schema.parse(await adapter.invoke(command, args));
     } catch (error) {
@@ -409,6 +390,11 @@ export function createCatalogApi(adapter: TauriAdapter): CatalogApi {
       if (!adapter.isAvailable()) throw { code: "catalog_missing" } satisfies IpcError;
       await invokeValidated("open_original", z.null(), { jobId });
     },
+    async openApplication(input) {
+      const jobId = jobIdSchema.parse(input);
+      if (!adapter.isAvailable()) throw { code: "catalog_missing" } satisfies IpcError;
+      await invokeValidated("open_application", z.null(), { jobId });
+    },
     async getSearchFacets() {
       if (!adapter.isAvailable()) {
         return searchFacetsSchema.parse({ skills: [], locations: [], sources: [] });
@@ -448,9 +434,8 @@ export const recoverLocalCatalog = () => catalogApi.recoverLocalCatalog();
 export const searchLocalJobs = (input: SearchQuery) => catalogApi.searchLocalJobs(input);
 export const getLocalJob = (input: JobId) => catalogApi.getLocalJob(input);
 export const openOriginalJob = (input: JobId) => catalogApi.openOriginalJob(input);
+export const openApplication = (input: JobId) => catalogApi.openApplication(input);
 export const getSearchFacets = () => catalogApi.getSearchFacets();
 export const getFilterOptions = () => catalogApi.getFilterOptions();
-export const autocompleteSkills = (query: string, limit = 10) =>
-  catalogApi.autocompleteSkills(query, limit);
-export const autocompleteLocations = (query: string, limit = 10) =>
-  catalogApi.autocompleteLocations(query, limit);
+export const autocompleteSkills = (query: string, limit = 10) => catalogApi.autocompleteSkills(query, limit);
+export const autocompleteLocations = (query: string, limit = 10) => catalogApi.autocompleteLocations(query, limit);

@@ -72,7 +72,7 @@ pub(crate) struct SkillDemand {
     pub(crate) category: Option<SkillCategory>,
     pub(crate) count: u64,
     pub(crate) share: f64,
-    /// Share of vacancies first seen in the most recent 30 days that ask for the skill.
+    /// Share among jobs posted (not merely imported) in the most recent 30 days.
     pub(crate) recent_share: Option<f64>,
 }
 
@@ -94,6 +94,7 @@ pub(crate) struct SalaryStats {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GroupSalary {
     pub(crate) key: String,
+    pub(crate) sample_size: u64,
     pub(crate) count: u64,
     pub(crate) salary: Option<SalaryStats>,
 }
@@ -108,6 +109,8 @@ pub(crate) struct WeekCount {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MarketOverview {
+    pub(crate) evidence: CatalogEvidence,
+    pub(crate) recent_jobs: u64,
     pub(crate) total: u64,
     pub(crate) with_salary: u64,
     pub(crate) skills: Vec<SkillDemand>,
@@ -126,28 +129,6 @@ pub(crate) struct MarketOverview {
 
 fn db(_: rusqlite::Error) -> IpcError {
     IpcError::Internal
-}
-
-fn query_pairs(
-    connection: &Connection,
-    sql: &str,
-    params: &[Value],
-) -> Result<Vec<(String, u64)>, IpcError> {
-    let mut statement = connection.prepare(sql).map_err(db)?;
-    let rows = statement
-        .query_map(params_from_iter(params.iter()), |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                row.get::<_, i64>(1)?,
-            ))
-        })
-        .map_err(db)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(db)?;
-    Ok(rows
-        .into_iter()
-        .map(|(key, count)| (key, u64::try_from(count).unwrap_or(0)))
-        .collect())
 }
 
 fn shares(rows: Vec<(String, u64)>, total: u64) -> Vec<CountShare> {
@@ -205,83 +186,174 @@ pub(crate) fn salary_stats(rows: &[(f64, String, String)]) -> Option<SalaryStats
     })
 }
 
-fn salary_rows(
+type SalaryRow = (f64, String, String);
+
+/// Freshness and posting dates are properties of the actual filtered sample.
+/// A freshly installed seed is not a sync, even when its lifecycle says active.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CatalogEvidence {
+    pub(crate) snapshot_jobs: u64,
+    pub(crate) snapshot_at: Option<String>,
+    pub(crate) stale_jobs: u64,
+    pub(crate) dated_jobs: u64,
+    pub(crate) earliest_posted_at: Option<String>,
+    pub(crate) latest_posted_at: Option<String>,
+}
+
+fn evidence_sql(connection: &Connection) -> (&'static str, &'static str) {
+    if is_library(connection) {
+        (
+            "meta.status = 'stale', meta.origin = 'seed' AND meta.last_seen_at IS NULL, meta.first_seen_at",
+            "JOIN job_meta AS meta ON meta.job_id = scope.id",
+        )
+    } else {
+        ("0, 1, NULL", "")
+    }
+}
+
+#[derive(Default)]
+struct Observations {
+    evidence: CatalogEvidence,
+    days: HashMap<String, u64>,
+}
+
+impl Observations {
+    /// Columns: posting date, stale flag, unverified snapshot flag, first seen.
+    fn record(&mut self, row: &rusqlite::Row<'_>, start: usize) -> rusqlite::Result<()> {
+        if let Some(day) = row.get::<_, Option<String>>(start)? {
+            *self.days.entry(day).or_default() += 1;
+        }
+        self.evidence.stale_jobs += u64::from(row.get::<_, bool>(start + 1)?);
+        if row.get::<_, bool>(start + 2)? {
+            self.evidence.snapshot_jobs += 1;
+            if self.evidence.snapshot_at.is_none() {
+                self.evidence.snapshot_at = row.get(start + 3)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, now: i64) -> (CatalogEvidence, Vec<(i64, u64)>) {
+        let posts: Vec<_> = self
+            .days
+            .into_iter()
+            .filter_map(|(date, count)| crate::timeutil::parse_iso8601(&date).map(|ts| (ts, count)))
+            .filter(|(ts, _)| *ts <= now)
+            .collect();
+        self.evidence.dated_jobs = posts.iter().map(|(_, n)| n).sum();
+        self.evidence.earliest_posted_at =
+            posts.iter().map(|(ts, _)| *ts).min().map(unix_to_rfc3339);
+        self.evidence.latest_posted_at = posts.iter().map(|(ts, _)| *ts).max().map(unix_to_rfc3339);
+        (self.evidence, posts)
+    }
+}
+
+fn target_sample(
     connection: &Connection,
     scope: &Scope,
-    group: Option<&str>,
-) -> Result<Vec<(String, f64, String, String)>, IpcError> {
-    let group_sql = group.unwrap_or("''");
+) -> Result<(CatalogEvidence, Vec<SalaryRow>), IpcError> {
+    let (flags, join) = evidence_sql(connection);
     let sql = format!(
         "WITH scope AS MATERIALIZED ({})
-         SELECT {group_sql}, job.salary_usd_year, job.source, coalesce(job.salary_currency, 'USD')
-         FROM scope JOIN jobs AS job ON job.id = scope.id
-         WHERE job.salary_usd_year IS NOT NULL",
+         SELECT job.salary_usd_year, job.source, coalesce(job.salary_currency, ''),
+                substr(job.posted_at, 1, 10), {flags}
+         FROM scope JOIN jobs AS job ON job.id = scope.id {join}",
         scope.sql
     );
     let mut statement = connection.prepare(&sql).map_err(db)?;
-    let rows = statement
-        .query_map(params_from_iter(scope.params.iter()), |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                row.get::<_, f64>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })
-        .map_err(db)?
-        .collect::<Result<Vec<_>, _>>()
+    let mut rows = statement
+        .query(params_from_iter(scope.params.iter()))
         .map_err(db)?;
-    Ok(rows)
+    let mut observations = Observations::default();
+    let mut salaries = Vec::new();
+    while let Some(row) = rows.next().map_err(db)? {
+        observations.record(row, 3).map_err(db)?;
+        if let Some(value) = valid_salary(row.get(0).map_err(db)?) {
+            salaries.push((value, row.get(1).map_err(db)?, row.get(2).map_err(db)?));
+        }
+    }
+    Ok((observations.finish(now_unix()).0, salaries))
+}
+
+fn valid_salary(value: Option<f64>) -> Option<f64> {
+    value.filter(|amount| amount.is_finite() && *amount > 0.0)
+}
+
+// Keep one set of salary observations. Each country and level refers to its
+// observations by index, including groups with too few salaries to publish.
+#[derive(Default)]
+struct MarketGroup {
+    count: u64,
+    salaries: Vec<usize>,
+}
+
+impl MarketGroup {
+    fn record(&mut self, salary: Option<usize>) {
+        self.count += 1;
+        if let Some(index) = salary {
+            self.salaries.push(index);
+        }
+    }
+}
+
+fn ranked<T>(
+    groups: HashMap<String, T>,
+    count: impl Fn(&T) -> u64,
+    limit: usize,
+) -> Vec<(String, T)> {
+    let mut rows: Vec<_> = groups
+        .into_iter()
+        .filter(|(key, _)| !key.is_empty())
+        .collect();
+    let order = |a: &(String, T), b: &(String, T)| {
+        count(&b.1).cmp(&count(&a.1)).then_with(|| a.0.cmp(&b.0))
+    };
+    if rows.len() > limit {
+        rows.select_nth_unstable_by(limit, order);
+        rows.truncate(limit);
+    }
+    rows.sort_unstable_by(order);
+    rows
 }
 
 fn grouped_salaries(
-    connection: &Connection,
-    scope: &Scope,
-    column: &str,
-    counts: Vec<(String, u64)>,
-) -> Result<Vec<GroupSalary>, IpcError> {
-    let mut by_group: HashMap<String, Vec<(f64, String, String)>> = HashMap::new();
-    for (group, salary, source, currency) in salary_rows(connection, scope, Some(column))? {
-        by_group
-            .entry(group)
-            .or_default()
-            .push((salary, source, currency));
-    }
-    Ok(counts
+    groups: HashMap<String, MarketGroup>,
+    salaries: &[SalaryRow],
+    limit: usize,
+) -> Vec<GroupSalary> {
+    ranked(groups, |group| group.count, limit)
         .into_iter()
-        .map(|(key, count)| GroupSalary {
-            salary: by_group.get(&key).and_then(|rows| salary_stats(rows)),
-            key,
-            count,
+        .map(|(key, group)| {
+            let observations: Vec<_> = group
+                .salaries
+                .iter()
+                .map(|&i| salaries[i].clone())
+                .collect();
+            GroupSalary {
+                key,
+                count: group.count,
+                sample_size: observations.len() as u64,
+                salary: salary_stats(&observations),
+            }
         })
-        .collect())
+        .collect()
 }
 
 fn skill_demand(
     connection: &Connection,
     scope: &Scope,
     total: u64,
-    soft: bool,
-    limit: usize,
-) -> Result<Vec<SkillDemand>, IpcError> {
-    let recent_cutoff = unix_to_rfc3339(now_unix() - 30 * DAY_SECONDS);
-    let library = is_library(connection);
-    let recent_join = if library {
-        "LEFT JOIN job_meta AS meta ON meta.job_id = scope.id"
-    } else {
-        ""
-    };
-    let recent_flag = if library {
-        "meta.first_seen_at >= ?"
-    } else {
-        "0"
-    };
+    recent_cutoff: &str,
+    generated_at: &str,
+    recent_total: u64,
+) -> Result<(Vec<SkillDemand>, Vec<SkillDemand>), IpcError> {
     let sql = format!(
         "WITH scope AS MATERIALIZED ({})
          SELECT skill.canonical_name, count(*) AS total,
-                sum(CASE WHEN {recent_flag} THEN 1 ELSE 0 END) AS recent
+                sum(CASE WHEN job.posted_at BETWEEN ? AND ? THEN 1 ELSE 0 END) AS recent
          FROM scope
-         {recent_join}
+         JOIN jobs AS job ON job.id = scope.id
          JOIN job_skills ON job_skills.job_id = scope.id
          JOIN skills AS skill ON skill.id = job_skills.skill_id
          GROUP BY skill.id
@@ -289,25 +361,8 @@ fn skill_demand(
         scope.sql
     );
     let mut params = scope.params.clone();
-    if library {
-        params.push(Value::Text(recent_cutoff.clone()));
-    }
-    let recent_total = if library {
-        let sql = format!(
-            "WITH scope AS MATERIALIZED ({})
-             SELECT count(*) FROM scope JOIN job_meta AS meta ON meta.job_id = scope.id WHERE meta.first_seen_at >= ?",
-            scope.sql
-        );
-        let mut recent_params = scope.params.clone();
-        recent_params.push(Value::Text(recent_cutoff));
-        connection
-            .query_row(&sql, params_from_iter(recent_params.iter()), |row| {
-                row.get::<_, i64>(0)
-            })
-            .map_err(db)?
-    } else {
-        0
-    };
+    params.push(Value::Text(recent_cutoff.to_owned()));
+    params.push(Value::Text(generated_at.to_owned()));
     let mut statement = connection.prepare(&sql).map_err(db)?;
     let rows = statement
         .query_map(params_from_iter(params.iter()), |row| {
@@ -321,25 +376,24 @@ fn skill_demand(
         .collect::<Result<Vec<_>, _>>()
         .map_err(db)?;
     let tax = taxonomy();
-    Ok(rows
+    // Both lists use the same ordering and population.
+    let (mut soft, mut hard): (Vec<_>, Vec<_>) = rows
         .into_iter()
-        .filter_map(|(skill, count, recent)| {
-            let category = tax.category_of(&skill);
-            let is_soft = category.is_some_and(|category| !category.is_hard());
-            (is_soft == soft).then(|| SkillDemand {
-                share: if total == 0 {
-                    0.0
-                } else {
-                    count as f64 / total as f64
-                },
-                recent_share: (recent_total >= 20).then(|| recent as f64 / recent_total as f64),
-                count: u64::try_from(count).unwrap_or(0),
-                category,
-                skill,
-            })
+        .map(|(skill, count, recent)| SkillDemand {
+            category: tax.category_of(&skill),
+            skill,
+            count: count as u64,
+            share: if total == 0 {
+                0.0
+            } else {
+                count as f64 / total as f64
+            },
+            recent_share: (recent_total >= 20).then(|| recent as f64 / recent_total as f64),
         })
-        .take(limit)
-        .collect())
+        .partition(|item| item.category.is_some_and(|category| !category.is_hard()));
+    soft.truncate(12);
+    hard.truncate(40);
+    Ok((hard, soft))
 }
 
 fn week_start(seconds: i64) -> i64 {
@@ -352,54 +406,85 @@ pub(crate) fn market_overview(
     filter: &MarketFilter,
 ) -> Result<MarketOverview, IpcError> {
     let scope = scope(connection, &filter.query())?;
-    let count = |extra: &str| -> Result<u64, IpcError> {
-        let sql = format!(
-            "WITH scope AS MATERIALIZED ({}) SELECT count(*) FROM scope JOIN jobs AS job ON job.id = scope.id {extra}",
-            scope.sql
-        );
-        connection
-            .query_row(&sql, params_from_iter(scope.params.iter()), |row| {
-                row.get::<_, i64>(0)
-            })
-            .map(|value| u64::try_from(value).unwrap_or(0))
-            .map_err(db)
-    };
-    let total = count("")?;
-    let with_salary = count("WHERE job.salary_usd_year IS NOT NULL")?;
-    let grouped = |expression: &str, limit: usize| -> Result<Vec<(String, u64)>, IpcError> {
-        let sql = format!(
-            "WITH scope AS MATERIALIZED ({}) SELECT {expression} AS bucket, count(*) AS total
-             FROM scope JOIN jobs AS job ON job.id = scope.id
-             WHERE {expression} IS NOT NULL AND {expression} <> ''
-             GROUP BY bucket ORDER BY total DESC, bucket LIMIT {limit}",
-            scope.sql
-        );
-        query_pairs(connection, &sql, &scope.params)
-    };
-    let all_salaries = salary_rows(connection, &scope, None)?
-        .into_iter()
-        .map(|(_, salary, source, currency)| (salary, source, currency))
-        .collect::<Vec<_>>();
-    let seniority_counts = grouped("job.seniority", 12)?;
-    let country_counts = grouped("job.country", 15)?;
     let now = now_unix();
-    // Use posting dates, not the import date shared by the whole offline seed.
-    // Anchor the window to the newest posting in scope, including older snapshots.
-    let days = query_pairs(
+    let recent_cutoff = unix_to_rfc3339(now - 30 * DAY_SECONDS);
+    let generated_at = unix_to_rfc3339(now);
+    let (flags, meta_join) = evidence_sql(connection);
+    // Keep skills out of this pass: each job contributes only once.
+    let sql = format!(
+        "WITH scope AS MATERIALIZED ({})
+         SELECT job.salary_usd_year, job.source, coalesce(job.salary_currency, ''),
+                coalesce(job.seniority, ''), coalesce(job.country, ''),
+                coalesce(job.remote_mode, ''), coalesce(job.employment_type, ''),
+                job.company, job.title, substr(job.posted_at, 1, 10), {flags},
+                coalesce(job.posted_at BETWEEN ? AND ?, 0)
+         FROM scope JOIN jobs AS job ON job.id = scope.id {meta_join}",
+        scope.sql
+    );
+    let mut params = scope.params.clone();
+    params.push(Value::Text(recent_cutoff.clone()));
+    params.push(Value::Text(generated_at.clone()));
+    let mut total = 0;
+    let mut recent_total = 0;
+    let mut all_salaries = Vec::new();
+    let mut seniorities = HashMap::<String, MarketGroup>::new();
+    let mut countries = HashMap::<String, MarketGroup>::new();
+    let mut modes = HashMap::new();
+    let mut employment = HashMap::new();
+    let mut companies = HashMap::new();
+    let mut titles = HashMap::new();
+    let mut sources = HashMap::new();
+    let mut observations = Observations::default();
+    {
+        let mut statement = connection.prepare(&sql).map_err(db)?;
+        let mut rows = statement.query(params_from_iter(&params)).map_err(db)?;
+        while let Some(row) = rows.next().map_err(db)? {
+            total += 1;
+            recent_total += u64::from(row.get::<_, bool>(13).map_err(db)?);
+            let source = row.get::<_, String>(1).map_err(db)?;
+            let salary = if let Some(amount) = valid_salary(row.get(0).map_err(db)?) {
+                let index = all_salaries.len();
+                all_salaries.push((amount, source.clone(), row.get(2).map_err(db)?));
+                Some(index)
+            } else {
+                None
+            };
+            seniorities
+                .entry(row.get(3).map_err(db)?)
+                .or_default()
+                .record(salary);
+            countries
+                .entry(row.get(4).map_err(db)?)
+                .or_default()
+                .record(salary);
+            *modes
+                .entry(row.get::<_, String>(5).map_err(db)?)
+                .or_default() += 1;
+            *employment
+                .entry(row.get::<_, String>(6).map_err(db)?)
+                .or_default() += 1;
+            *companies
+                .entry(row.get::<_, String>(7).map_err(db)?)
+                .or_default() += 1;
+            *titles
+                .entry(row.get::<_, String>(8).map_err(db)?)
+                .or_default() += 1;
+            *sources.entry(source).or_default() += 1;
+            observations.record(row, 9).map_err(db)?;
+        }
+    }
+    let (skills, soft_skills) = skill_demand(
         connection,
-        &format!(
-            "WITH scope AS MATERIALIZED ({}) SELECT substr(job.posted_at, 1, 10), count(*)
-             FROM scope JOIN jobs AS job ON job.id = scope.id
-             WHERE job.posted_at IS NOT NULL GROUP BY 1",
-            scope.sql
-        ),
-        &scope.params,
+        &scope,
+        total,
+        &recent_cutoff,
+        &generated_at,
+        recent_total,
     )?;
-    let posts = days
-        .into_iter()
-        .filter_map(|(date, count)| crate::timeutil::parse_iso8601(&date).map(|ts| (ts, count)))
-        .filter(|(ts, _)| *ts <= now)
-        .collect::<Vec<_>>();
+    let top = |groups, limit| shares(ranked(groups, |count| *count, limit), total);
+    let with_salary = all_salaries.len() as u64;
+    // Anchor the window to the newest posting, including older snapshots.
+    let (evidence, posts) = observations.finish(now);
     let latest = posts.iter().map(|(ts, _)| *ts).max().unwrap_or(now);
     let weekly_start = week_start(latest) - 11 * 7 * DAY_SECONDS;
     let mut weekly: BTreeMap<i64, u64> = (0..12)
@@ -410,17 +495,22 @@ pub(crate) fn market_overview(
             *total += count;
         }
     }
+    if evidence.dated_jobs == 0 {
+        weekly.clear();
+    }
     Ok(MarketOverview {
-        skills: skill_demand(connection, &scope, total, false, 40)?,
-        soft_skills: skill_demand(connection, &scope, total, true, 12)?,
+        evidence,
+        recent_jobs: recent_total,
+        skills,
+        soft_skills,
         salary: salary_stats(&all_salaries),
-        by_seniority: grouped_salaries(connection, &scope, "job.seniority", seniority_counts)?,
-        by_country: grouped_salaries(connection, &scope, "job.country", country_counts)?,
-        work_modes: shares(grouped("job.remote_mode", 3)?, total),
-        employment_types: shares(grouped("job.employment_type", 7)?, total),
-        top_companies: shares(grouped("job.company", 15)?, total),
-        top_titles: shares(grouped("job.title", 15)?, total),
-        sources: shares(grouped("job.source", 10)?, total),
+        by_seniority: grouped_salaries(seniorities, &all_salaries, 12),
+        by_country: grouped_salaries(countries, &all_salaries, 15),
+        work_modes: top(modes, 3),
+        employment_types: top(employment, 7),
+        top_companies: top(companies, 15),
+        top_titles: top(titles, 15),
+        sources: top(sources, 10),
         weekly: weekly
             .into_iter()
             .map(|(week, count)| WeekCount {
@@ -428,7 +518,7 @@ pub(crate) fn market_overview(
                 count,
             })
             .collect(),
-        generated_at: unix_to_rfc3339(now),
+        generated_at,
         total,
         with_salary,
     })
@@ -444,6 +534,7 @@ pub(crate) struct GapSkill {
     /// Median salary of target vacancies with the skill relative to those without it.
     pub(crate) salary_premium: Option<f64>,
     pub(crate) salary_sample: u64,
+    pub(crate) comparison_sample: u64,
     /// Your skills that most often appear together with this one.
     pub(crate) pairs_with: Vec<String>,
 }
@@ -461,6 +552,9 @@ pub(crate) struct PlanStep {
 pub(crate) struct SkillGapReport {
     pub(crate) target_roles: Vec<String>,
     pub(crate) target_jobs: u64,
+    pub(crate) evidence: CatalogEvidence,
+    pub(crate) coverage_sample: u64,
+    pub(crate) salary_sample: u64,
     pub(crate) strengths: Vec<GapSkill>,
     pub(crate) gaps: Vec<GapSkill>,
     pub(crate) plan: Vec<PlanStep>,
@@ -539,7 +633,7 @@ fn scope_skill_map(
     while let Some(row) = rows.next().map_err(db)? {
         let id: i64 = row.get(0).map_err(db)?;
         let skill: Option<String> = row.get(1).map_err(db)?;
-        let salary: Option<f64> = row.get(2).map_err(db)?;
+        let salary = valid_salary(row.get(2).map_err(db)?);
         let entry = map.entry(id).or_insert_with(|| (BTreeSet::new(), salary));
         if let Some(skill) = skill {
             if tax.category_of(&skill).is_some_and(SkillCategory::is_hard) {
@@ -583,15 +677,26 @@ pub(crate) fn skill_gap(
     connection: &Connection,
     profile: &UserProfile,
 ) -> Result<SkillGapReport, IpcError> {
+    target_analysis(connection, profile).map(|(report, _)| report)
+}
+
+fn target_analysis(
+    connection: &Connection,
+    profile: &UserProfile,
+) -> Result<(SkillGapReport, Vec<SalaryRow>), IpcError> {
     let tax = taxonomy();
     let owned = profile
         .skills
         .iter()
         .map(|skill| tax.canonical_name(skill))
+        .filter(|skill| tax.category_of(skill).is_some_and(SkillCategory::is_hard))
         .collect::<HashSet<_>>();
     let empty = SkillGapReport {
         target_roles: profile.preferred_roles.clone(),
         target_jobs: 0,
+        evidence: CatalogEvidence::default(),
+        coverage_sample: 0,
+        salary_sample: 0,
         strengths: Vec::new(),
         gaps: Vec::new(),
         plan: Vec::new(),
@@ -600,12 +705,26 @@ pub(crate) fn skill_gap(
         generated_at: unix_to_rfc3339(now_unix()),
     };
     let Some(scope) = profile_scope(connection, profile)? else {
-        return Ok(empty);
+        return Ok((empty, Vec::new()));
     };
     let map = scope_skill_map(connection, &scope)?;
     let total = map.len() as u64;
     if total == 0 {
-        return Ok(empty);
+        return Ok((empty, Vec::new()));
+    }
+    if owned.is_empty() {
+        // A target role still gives us a market and salary sample. Without a
+        // comparable skill set it gives us neither personal gaps nor coverage.
+        let (evidence, salaries) = target_sample(connection, &scope)?;
+        return Ok((
+            SkillGapReport {
+                target_jobs: total,
+                evidence,
+                salary_sample: salaries.len() as u64,
+                ..empty
+            },
+            salaries,
+        ));
     }
     let mut counts: HashMap<String, u64> = HashMap::new();
     let mut pairs: HashMap<String, HashMap<String, u64>> = HashMap::new();
@@ -662,6 +781,7 @@ pub(crate) fn skill_gap(
             share: count as f64 / total as f64,
             salary_premium: premium,
             salary_sample,
+            comparison_sample: without.len() as u64,
             pairs_with: pair_list
                 .into_iter()
                 .take(3)
@@ -737,26 +857,38 @@ pub(crate) fn skill_gap(
     for step in plan.iter().filter(|step| step.phase == 1) {
         after.insert(step.skill.skill.clone());
     }
-    Ok(SkillGapReport {
-        target_roles: profile.preferred_roles.clone(),
-        target_jobs: total,
-        coverage_now: coverage_share(&map, &owned),
-        coverage_after_plan: coverage_share(&map, &after),
-        strengths,
-        gaps,
-        plan,
-        generated_at: unix_to_rfc3339(now_unix()),
-    })
+    let (evidence, salaries) = target_sample(connection, &scope)?;
+    Ok((
+        SkillGapReport {
+            evidence,
+            salary_sample: salaries.len() as u64,
+            coverage_sample: map
+                .values()
+                .filter(|(skills, _)| !skills.is_empty())
+                .count() as u64,
+            target_roles: profile.preferred_roles.clone(),
+            target_jobs: total,
+            coverage_now: coverage_share(&map, &owned),
+            coverage_after_plan: coverage_share(&map, &after),
+            strengths,
+            gaps,
+            plan,
+            generated_at: unix_to_rfc3339(now_unix()),
+        },
+        salaries,
+    ))
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Recommendation {
     pub(crate) job: JobSummary,
-    pub(crate) score: u8,
+    pub(crate) score: Option<u8>,
     pub(crate) matched: Vec<String>,
     pub(crate) missing: Vec<String>,
     pub(crate) blockers: u32,
+    pub(crate) sample_size: usize,
+    pub(crate) snapshot_at: Option<String>,
 }
 
 /// Loads the fields matching needs (no description) for many vacancies at once.
@@ -768,21 +900,19 @@ fn load_match_inputs(connection: &Connection, ids: &[i64]) -> Result<Vec<JobDeta
     let mut details: BTreeMap<i64, JobDetail> = BTreeMap::new();
     for chunk in ids.chunks(400) {
         let placeholders = vec!["?"; chunk.len()].join(", ");
-        let status = if library {
-            "(SELECT status FROM job_meta WHERE job_id = job.id)"
+        let (lifecycle, join) = if library {
+            (
+                "meta.status, meta.first_seen_at, meta.origin, meta.last_seen_at",
+                "JOIN job_meta AS meta ON meta.job_id = job.id",
+            )
         } else {
-            "NULL"
-        };
-        let first_seen = if library {
-            "(SELECT first_seen_at FROM job_meta WHERE job_id = job.id)"
-        } else {
-            "NULL"
+            ("NULL, NULL, NULL, NULL", "")
         };
         let sql = format!(
-            "SELECT id, title, company, location_text, remote_mode, seniority, salary_min, salary_max,
+            "SELECT job.id, title, company, location_text, remote_mode, seniority, salary_min, salary_max,
                     salary_currency, salary_period, posted_at, source, attribution, employment_type,
-                    salary_usd_year, source_url, apply_url, snapshot_version, country, {status}, {first_seen}
-             FROM jobs AS job WHERE id IN ({placeholders})"
+                    salary_usd_year, source_url, apply_url, snapshot_version, country, {lifecycle}
+             FROM jobs AS job {join} WHERE job.id IN ({placeholders})"
         );
         let mut statement = connection.prepare(&sql).map_err(db)?;
         let rows = statement
@@ -801,6 +931,8 @@ fn load_match_inputs(connection: &Connection, ids: &[i64]) -> Result<Vec<JobDeta
                 });
                 let status: Option<String> = row.get(19)?;
                 let first_seen: Option<String> = row.get(20)?;
+                let origin: Option<String> = row.get(21)?;
+                let last_seen_at = row.get(22)?;
                 Ok((
                     id,
                     JobDetail {
@@ -828,9 +960,9 @@ fn load_match_inputs(connection: &Connection, ids: &[i64]) -> Result<Vec<JobDeta
                         lifecycle: status.and_then(|status| JobStatus::parse(&status)).map(
                             |status| crate::search::dto::JobLifecycle {
                                 status,
-                                origin: String::new(),
+                                origin: origin.unwrap_or_default(),
                                 first_seen_at: first_seen.unwrap_or_default(),
-                                last_seen_at: None,
+                                last_seen_at,
                                 closed_at: None,
                                 expires_at: None,
                                 source_synced_at: None,
@@ -878,8 +1010,8 @@ pub(crate) fn recommendations(
     };
     let sql = format!(
         "WITH scope AS MATERIALIZED ({}) SELECT scope.id FROM scope JOIN jobs AS job ON job.id = scope.id
-         ORDER BY job.posted_at IS NULL, job.posted_at DESC, scope.id DESC LIMIT {RECOMMENDATION_CANDIDATES}",
-        scope.sql
+         ORDER BY job.posted_at IS NULL, job.posted_at DESC, scope.id DESC LIMIT {}",
+        scope.sql, RECOMMENDATION_CANDIDATES.saturating_add(exclude.len())
     );
     let mut statement = connection.prepare(&sql).map_err(db)?;
     let ids = statement
@@ -891,6 +1023,7 @@ pub(crate) fn recommendations(
         .map_err(db)?
         .into_iter()
         .filter(|id| !exclude.contains(id))
+        .take(RECOMMENDATION_CANDIDATES)
         .collect::<Vec<_>>();
     let mut scored = Vec::new();
     for job in load_match_inputs(connection, &ids)? {
@@ -903,7 +1036,14 @@ pub(crate) fn recommendations(
             })
             .count();
         let summary = crate::emmy::tools::summary(&job);
+        let snapshot_at = job
+            .lifecycle
+            .as_ref()
+            .filter(|life| life.origin == "seed" && life.last_seen_at.is_none())
+            .map(|life| life.first_seen_at.clone());
         scored.push(Recommendation {
+            sample_size: 0, // Set across all measurable candidates before taking the limit.
+            snapshot_at,
             score: breakdown.score,
             matched: breakdown.skills.matched.iter().take(6).cloned().collect(),
             missing: breakdown.skills.missing.iter().take(4).cloned().collect(),
@@ -912,12 +1052,18 @@ pub(crate) fn recommendations(
         });
     }
     scored.sort_by(|left, right| {
-        left.blockers
-            .cmp(&right.blockers)
+        left.score
+            .is_none()
+            .cmp(&right.score.is_none())
+            .then(left.blockers.cmp(&right.blockers))
             .then(right.score.cmp(&left.score))
             .then(right.job.posted_at.cmp(&left.job.posted_at))
     });
+    let sample_size = scored.partition_point(|item| item.score.is_some());
     scored.truncate(limit);
+    for item in &mut scored {
+        item.sample_size = sample_size;
+    }
     Ok(scored)
 }
 
@@ -927,6 +1073,7 @@ pub(crate) struct RoleFit {
     pub(crate) title: String,
     pub(crate) job_count: u64,
     pub(crate) fit_share: f64,
+    pub(crate) sample_size: u64,
     pub(crate) salary: Option<SalaryStats>,
 }
 
@@ -978,7 +1125,7 @@ pub(crate) fn career_report(
             .collect::<HashSet<_>>();
         let titles = {
             let sql = format!(
-                "WITH scope AS MATERIALIZED ({}) SELECT scope.id, job.title_normalized, job.salary_usd_year, job.source, coalesce(job.salary_currency, 'USD')
+                "WITH scope AS MATERIALIZED ({}) SELECT scope.id, job.title_normalized, job.salary_usd_year, job.source, coalesce(job.salary_currency, '')
                  FROM scope JOIN jobs AS job ON job.id = scope.id",
                 scope.sql
             );
@@ -1008,7 +1155,7 @@ pub(crate) fn career_report(
             entry.0 += 1;
             if fitting.contains(&id) {
                 entry.1 += 1;
-                if let Some(salary) = salary {
+                if let Some(salary) = valid_salary(salary) {
                     entry.2.push((salary, source, currency));
                 }
             }
@@ -1020,6 +1167,7 @@ pub(crate) fn career_report(
                 title,
                 job_count: total,
                 fit_share: fit as f64 / total as f64,
+                sample_size: salaries.len() as u64,
                 salary: salary_stats(&salaries),
             })
             .collect::<Vec<_>>();
@@ -1032,41 +1180,29 @@ pub(crate) fn career_report(
         fits.truncate(8);
         role_fits = fits;
     }
-    let salary_for_target = match profile_scope(connection, profile)? {
-        Some(scope) => {
-            let rows = salary_rows(connection, &scope, None)?
-                .into_iter()
-                .map(|(_, salary, source, currency)| (salary, source, currency))
-                .collect::<Vec<_>>();
-            salary_stats(&rows)
-        }
-        None => None,
-    };
-    let expected_salary_percentile = match (profile.salary_min_usd_year, &salary_for_target) {
-        (Some(expected), Some(stats)) => {
-            let points = [
-                (0.10, stats.p10),
-                (0.25, stats.p25),
-                (0.50, stats.median),
-                (0.75, stats.p75),
-                (0.90, stats.p90),
-            ];
-            let mut percentile = if expected <= stats.p10 { 0.10 } else { 0.90 };
-            for window in points.windows(2) {
-                let ((low_p, low_v), (high_p, high_v)) = (window[0], window[1]);
-                if expected >= low_v && expected <= high_v && high_v > low_v {
-                    percentile = low_p + (expected - low_v) / (high_v - low_v) * (high_p - low_p);
-                }
-            }
-            Some((percentile * 100.0).round() / 100.0)
-        }
-        _ => None,
-    };
+    let (gap, salaries) = target_analysis(connection, profile)?;
+    let salary_for_target = salary_stats(&salaries);
+    // Use the observed distribution, not interpolation between rounded deciles.
+    // Ties get midrank, so a constant sample and an equal expectation yield 50%.
+    let expected_salary_percentile = profile
+        .salary_min_usd_year
+        .zip(salary_for_target.as_ref())
+        .map(|(expected, stats)| {
+            let rank: f64 = salaries
+                .iter()
+                .map(|(value, _, _)| match value.total_cmp(&expected) {
+                    std::cmp::Ordering::Less => 1.0,
+                    std::cmp::Ordering::Equal => 0.5,
+                    std::cmp::Ordering::Greater => 0.0,
+                })
+                .sum();
+            (rank * 100.0 / stats.sample_size as f64).round() / 100.0
+        });
     Ok(CareerReport {
         role_fits,
         salary_for_target,
         expected_salary_percentile,
-        gap: skill_gap(connection, profile)?,
+        gap,
     })
 }
 
@@ -1202,6 +1338,163 @@ mod tests {
         assert_eq!(salary.sources[0].key, "greenhouse");
         assert_eq!(overview.by_country[0].key, "US");
         assert_eq!(overview.work_modes[0].key, "remote");
+    }
+
+    #[test]
+    fn market_counts_each_job_once_and_breaks_ties_by_name() {
+        let (_dir, connection) = library();
+        let market = market_overview(
+            &connection,
+            &MarketFilter {
+                role: "Backend Engineer".into(),
+                ..Default::default()
+            },
+        )
+        .expect("market");
+        assert_eq!(market.top_companies[2].key, "Company 10");
+        assert_eq!(
+            market.top_companies.iter().map(|c| c.count).sum::<u64>(),
+            market.total
+        );
+        assert_eq!(market.by_seniority[0].count, 12);
+        assert_eq!(market.by_country[0].salary, market.salary);
+        let empty = market_overview(
+            &connection,
+            &MarketFilter {
+                role: "nonexistentvacancy".into(),
+                ..Default::default()
+            },
+        )
+        .expect("no matches");
+        assert_eq!(empty.total, 0);
+        assert!(empty.skills.is_empty() && empty.soft_skills.is_empty());
+        assert!(empty.salary.is_none());
+        assert!(empty.weekly.iter().all(|week| week.count == 0));
+    }
+
+    #[test]
+    fn age_is_based_on_posting_not_import_and_snapshots_are_identified() {
+        let (_dir, connection) = library();
+        connection.execute_batch(
+            "UPDATE jobs SET posted_at = '2020-01-01T12:00:00Z' WHERE title = 'Backend Engineer';
+             UPDATE job_meta SET origin = 'seed', first_seen_at = '2020-02-02T00:00:00Z', last_seen_at = NULL
+               WHERE job_id IN (SELECT id FROM jobs WHERE title = 'Backend Engineer');
+             UPDATE job_meta SET status = 'stale' WHERE job_id IN (SELECT id FROM jobs WHERE company = 'Company 0');
+             UPDATE job_meta SET status = 'closed' WHERE job_id IN (SELECT id FROM jobs WHERE company = 'Company 1');
+             UPDATE jobs SET posted_at = NULL WHERE company = 'Company 2';"
+        ).expect("offline sample");
+        let market = market_overview(
+            &connection,
+            &MarketFilter {
+                role: "Backend Engineer".into(),
+                ..Default::default()
+            },
+        )
+        .expect("market");
+        assert_eq!(market.total, 11);
+        assert_eq!(market.evidence.snapshot_jobs, 11);
+        assert_eq!(market.evidence.stale_jobs, 1);
+        assert_eq!(market.evidence.dated_jobs, 10);
+        assert_eq!(
+            market.evidence.latest_posted_at.as_deref(),
+            Some("2020-01-01T00:00:00Z")
+        );
+        assert_eq!(market.recent_jobs, 0);
+        assert_eq!(market.weekly.last().expect("anchored week").count, 10);
+        assert!(market.skills.iter().all(|s| s.recent_share.is_none()));
+        let career = career_report(&connection, &profile()).expect("report");
+        assert_eq!(career.gap.evidence, market.evidence);
+        assert_eq!(career.gap.coverage_sample, 11);
+        let first = recommendations(&connection, &profile(), 1, &HashSet::new()).expect("first");
+        let hidden = first[0].job.id.as_i64().expect("id");
+        let items = recommendations(&connection, &profile(), 10, &HashSet::from([hidden]))
+            .expect("untracked");
+        assert_eq!(items.len(), 10);
+        assert!(items.iter().all(|rec| rec.sample_size == 10
+            && rec.job.id.as_i64().ok() != Some(hidden)
+            && rec.snapshot_at.as_deref() == Some("2020-02-02T00:00:00Z")));
+    }
+
+    #[test]
+    fn percentile_uses_empirical_ties_and_small_samples_hide_the_median_not_the_count() {
+        let (_dir, connection) = library();
+        connection.execute_batch(
+            "UPDATE jobs SET salary_usd_year = 140000 WHERE title = 'Backend Engineer';
+             DELETE FROM job_skills WHERE job_id = (SELECT id FROM jobs WHERE company = 'Company 0');"
+        ).expect("equal salaries");
+        let mut person = profile();
+        let report = career_report(&connection, &person).expect("midpoint");
+        assert_eq!(report.expected_salary_percentile, Some(0.5));
+        assert_eq!(report.gap.target_jobs, 12);
+        assert_eq!(report.gap.coverage_sample, 11);
+        person.salary_min_usd_year = Some(200_000.0);
+        assert_eq!(
+            career_report(&connection, &person)
+                .expect("above")
+                .expected_salary_percentile,
+            Some(1.0)
+        );
+        connection
+            .execute_batch(
+                "UPDATE jobs SET salary_usd_year = NULL WHERE title = 'Backend Engineer' AND
+             company NOT IN ('Company 0', 'Company 1', 'Company 2', 'Company 3');",
+            )
+            .expect("sparse salaries");
+        let market = market_overview(
+            &connection,
+            &MarketFilter {
+                role: "Backend Engineer".into(),
+                ..Default::default()
+            },
+        )
+        .expect("market");
+        assert_eq!(market.by_country[0].sample_size, 4);
+        assert_eq!(market.with_salary, 4);
+        assert!(market.by_country[0].salary.is_none());
+        let career = career_report(&connection, &person).expect("career");
+        assert_eq!(career.gap.salary_sample, 4);
+        assert!(career.expected_salary_percentile.is_none());
+    }
+
+    #[test]
+    fn unknown_matches_follow_measured_zero_and_do_not_invent_gaps_or_coverage() {
+        let (_directory, connection) = library();
+        let mut person = profile();
+        person.skills.clear();
+        person.country = None;
+        person.seniority = None;
+        person.remote_modes.clear();
+        person.salary_min_usd_year = None;
+        // These listings still match full-text search, not necessarily the role.
+        // The newest one has no comparable title other than its seniority level.
+        connection
+            .execute_batch(
+                "UPDATE jobs SET title = 'Mechanic', description_text = 'Backend Engineer'
+                   WHERE company = 'Company 10';
+                 UPDATE jobs SET title = 'Senior', description_text = 'Backend Engineer'
+                   WHERE company = 'Company 11';",
+            )
+            .expect("sparse listings");
+        let rows = recommendations(&connection, &person, 20, &HashSet::new()).expect("matches");
+        assert_eq!(rows.len(), 12);
+        assert_eq!(rows[10].score, Some(0));
+        assert_eq!(rows[11].score, None);
+        assert!(rows.iter().all(|item| item.sample_size == 11
+            && item.matched.is_empty()
+            && item.missing.is_empty()));
+        let page = recommendations(&connection, &person, 1, &HashSet::new()).expect("top match");
+        assert_eq!(page[0].sample_size, 11);
+        let career = career_report(&connection, &person).expect("no skill data");
+        assert_eq!(career.gap.target_jobs, 12);
+        assert_eq!(career.gap.salary_sample, 12);
+        assert!(career.salary_for_target.is_some());
+        assert_eq!(career.gap.coverage_sample, 0);
+        assert!(career.gap.gaps.is_empty() && career.gap.plan.is_empty());
+        person.skills.push("Rust".into());
+        let measured = skill_gap(&connection, &person).expect("comparable skills");
+        assert_eq!(measured.coverage_sample, 12);
+        assert_eq!(measured.coverage_now, 0.0);
+        assert!(!measured.gaps.is_empty());
     }
 
     #[test]

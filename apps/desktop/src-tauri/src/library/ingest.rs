@@ -152,8 +152,21 @@ fn content_hash(job: &IncomingJob) -> String {
         job.description.as_str(),
         job.posted_at.as_deref().unwrap_or_default(),
         job.apply_url.as_deref().unwrap_or_default(),
+        job.source_url.as_str(),
+        job.attribution.as_str(),
+        job.country.as_deref().unwrap_or_default(),
+        job.city.as_deref().unwrap_or_default(),
+        job.remote_mode.map(RemoteMode::as_str).unwrap_or_default(),
+        job.employment_type
+            .map(EmploymentType::as_str)
+            .unwrap_or_default(),
+        job.seniority.map(Seniority::as_str).unwrap_or_default(),
     ] {
         hasher.update(part.as_bytes());
+        hasher.update([0x1f]);
+    }
+    for tag in &job.tags {
+        hasher.update(tag.as_bytes());
         hasher.update([0x1f]);
     }
     if let Some(salary) = &job.salary {
@@ -163,6 +176,22 @@ fn content_hash(job: &IncomingJob) -> String {
         ));
     }
     format!("{:x}", hasher.finalize())
+}
+
+/// A fresh install may restore saved references from a different catalog. Keep
+/// synced IDs disjoint from v1 rowids and stable across rebuilds and feed order.
+/// The 53-bit range also round-trips through JavaScript numbers. A collision
+/// fails the insert instead of silently binding a saved reference to another job.
+fn synced_id(job: &IncomingJob) -> i64 {
+    let mut digest = Sha256::new();
+    digest.update(job.source.as_bytes());
+    digest.update([0]);
+    digest.update(job.source_job_id.as_bytes());
+    let bytes = digest.finalize();
+    let mut identity = [0_u8; 8];
+    identity.copy_from_slice(&bytes[..8]);
+    const START: i64 = 1_i64 << 52;
+    START | (i64::from_be_bytes(identity) & (START - 1))
 }
 
 fn job_skills(job: &IncomingJob) -> Vec<String> {
@@ -178,6 +207,14 @@ fn job_skills(job: &IncomingJob) -> Vec<String> {
     names
 }
 
+struct ExistingJob {
+    id: i64,
+    previous_hash: Option<String>,
+    old_key: Option<String>,
+    source: String,
+    status: Option<String>,
+}
+
 /// Inserts or refreshes one vacancy. The caller owns the surrounding transaction.
 pub(crate) fn upsert_job(
     connection: &Connection,
@@ -186,19 +223,30 @@ pub(crate) fn upsert_job(
 ) -> rusqlite::Result<UpsertOutcome> {
     let title = clip(&job.title, 300);
     let company = clip(&job.company, 200);
-    if title.is_empty() || company.is_empty() || !valid_http_url(&job.source_url) {
+    if title.is_empty()
+        || company.is_empty()
+        || job.source_job_id.trim().is_empty()
+        || !valid_http_url(&job.source_url)
+    {
         return Ok(UpsertOutcome::Skipped);
     }
     let apply_url = job.apply_url.clone().filter(|url| valid_http_url(url));
     let hash = content_hash(job);
-    let existing: Option<(i64, Option<String>)> = connection
+    let existing = connection
         .query_row(
-            "SELECT job.id, meta.content_hash FROM jobs AS job
+            "SELECT job.id, meta.content_hash, meta.dedup_key, job.source, meta.status FROM jobs AS job
              LEFT JOIN job_meta AS meta ON meta.job_id = job.id
              WHERE (job.source = ?1 AND job.source_job_id = ?2) OR job.source_url = ?3
+             ORDER BY (job.source = ?1 AND job.source_job_id = ?2) DESC
              LIMIT 1",
             params![job.source, job.source_job_id, job.source_url],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok(ExistingJob {
+                id: row.get(0)?,
+                previous_hash: row.get(1)?,
+                old_key: row.get(2)?,
+                source: row.get(3)?,
+                status: row.get(4)?,
+            }),
         )
         .optional()?;
     let board_key = board_key_for(job.source, &job.source_job_id);
@@ -212,18 +260,31 @@ pub(crate) fn upsert_job(
         )
     });
 
-    if let Some((id, previous_hash)) = existing {
-        let changed = previous_hash
-            .as_deref()
-            .is_some_and(|previous| previous != hash);
+    let key = dedup_key(&title, &company, job.country.as_deref(), &job.location_text);
+    if let Some(ExistingJob {
+        id,
+        previous_hash,
+        old_key,
+        source,
+        status,
+    }) = existing
+    {
+        if source != job.source {
+            // Never overwrite or re-confirm a different provider's attribution.
+            return Ok(UpsertOutcome::Skipped);
+        }
+        // A legacy row has no content hash until its first *actual* refresh.
+        let changed = previous_hash.as_deref() != Some(hash.as_str());
         if changed {
             let skills = job_skills(job);
             connection.execute(
                 "UPDATE jobs SET title = ?1, title_normalized = ?2, company = ?3, company_normalized = ?4,
                    description_text = ?5, seniority = ?6, employment_type = ?7, remote_mode = ?8,
                    country = ?9, city = ?10, location_text = ?11, salary_min = ?12, salary_max = ?13,
-                   salary_currency = ?14, salary_period = ?15, salary_usd_year = ?16, posted_at = coalesce(?17, posted_at),
-                   apply_url = ?18, skills_text = ?19, search_aliases = ?20
+                   salary_currency = ?14, salary_period = ?15, salary_usd_year = ?16,
+                   posted_at = CASE WHEN source = 'himalayas' THEN NULL ELSE coalesce(?17, posted_at) END,
+                   apply_url = ?18, skills_text = ?19, search_aliases = ?20,
+                   source_url = ?22, attribution = ?23, source_job_id = ?24, snapshot_version = 'sync'
                  WHERE id = ?21",
                 params![
                     title,
@@ -247,6 +308,9 @@ pub(crate) fn upsert_job(
                     skills.join(" "),
                     skills.iter().map(|name| name.to_lowercase()).collect::<Vec<_>>().join(" "),
                     id,
+                    job.source_url,
+                    clip(&job.attribution, 200),
+                    job.source_job_id,
                 ],
             )?;
             replace_job_skills(connection, context, id, &skills)?;
@@ -256,17 +320,22 @@ pub(crate) fn upsert_job(
              VALUES (?1, 'active', 'sync', ?2, ?3, ?4, ?4, ?5, ?6)
              ON CONFLICT(job_id) DO UPDATE SET
                status = 'active', closed_at = NULL, last_seen_at = ?4,
-               expires_at = coalesce(?5, job_meta.expires_at), content_hash = ?6,
-               board_key = coalesce(job_meta.board_key, ?3)",
+               expires_at = ?5, content_hash = ?6, dedup_key = ?2, board_key = ?3",
             params![
                 id,
-                dedup_key(&title, &company, job.country.as_deref(), &job.location_text),
+                key,
                 board_key,
                 context.now,
                 job.expires_at,
                 hash
             ],
         )?;
+        if let Some(old_key) = old_key.as_deref().filter(|old| *old != key) {
+            deduplicate_key(connection, old_key).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        }
+        if changed || status.as_deref() != Some("active") {
+            deduplicate_key(connection, &key).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        }
         return Ok(if changed {
             UpsertOutcome::Updated(id)
         } else {
@@ -280,8 +349,8 @@ pub(crate) fn upsert_job(
            source_job_id, title, title_normalized, company, company_normalized, description_text,
            seniority, employment_type, remote_mode, country, city, location_text, salary_min, salary_max,
            salary_currency, salary_period, salary_usd_year, posted_at, source, source_url, apply_url,
-           attribution, skills_text, search_aliases, snapshot_version
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, 'sync')",
+           attribution, skills_text, search_aliases, snapshot_version, id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, 'sync', ?25)",
         params![
             job.source_job_id,
             title,
@@ -300,18 +369,18 @@ pub(crate) fn upsert_job(
             salary.as_ref().and_then(|value| value.currency.clone()),
             salary.as_ref().and_then(|value| value.period.clone()),
             salary_usd_year,
-            job.posted_at.clone().or_else(|| Some(context.now.clone())),
+            job.posted_at,
             job.source,
             job.source_url,
             apply_url,
             clip(&job.attribution, 200),
             skills.join(" "),
             skills.iter().map(|name| name.to_lowercase()).collect::<Vec<_>>().join(" "),
+            synced_id(job),
         ],
     )?;
     let id = connection.last_insert_rowid();
     replace_job_skills(connection, context, id, &skills)?;
-    let key = dedup_key(&title, &company, job.country.as_deref(), &job.location_text);
     connection.execute(
         "INSERT INTO job_meta(job_id, status, origin, dedup_key, board_key, first_seen_at, last_seen_at, expires_at, content_hash)
          VALUES (?1, 'active', 'sync', ?2, ?3, ?4, ?4, ?5, ?6)",
@@ -592,14 +661,93 @@ mod tests {
     }
 
     #[test]
-    fn seed_vacancies_are_confirmed_without_rewrites_and_missing_ones_close() {
+    fn ambiguous_duplicates_split_on_changed_title_and_keep_source_identity() {
+        let (_directory, connection) = library();
+        let context = IngestContext::new(&connection, "2026-12-11T00:00:00Z".to_owned()).unwrap();
+        let mut first = incoming("201", "Data Engineer");
+        first.posted_at = None;
+        let id = upsert_job(&connection, &context, &first)
+            .unwrap()
+            .job_id()
+            .unwrap();
+        let mut second = incoming("202", "Data Engineer");
+        let second_id = upsert_job(&connection, &context, &second)
+            .unwrap()
+            .job_id()
+            .unwrap();
+        assert_ne!(id, second_id);
+        assert_eq!(id, super::synced_id(&first));
+        assert!((1_i64 << 52..1_i64 << 53).contains(&id));
+        let hidden = || {
+            connection.query_row(
+            "SELECT count(*) FROM job_meta WHERE job_id IN (?1,?2) AND duplicate_of IS NOT NULL",
+            [id,second_id], |row| row.get::<_, i64>(0),
+        ).unwrap()
+        };
+        assert_eq!(hidden(), 1);
+        second.description = "Another opening in the same team".to_owned();
+        upsert_job(&connection, &context, &second).unwrap();
+        assert_eq!(
+            hidden(),
+            0,
+            "matching titles are not enough for distinct source IDs"
+        );
+        second.description = first.description.clone();
+        second.location_text = "Munich, Germany".to_owned();
+        second.city = Some("Munich".to_owned());
+        upsert_job(&connection, &context, &second).unwrap();
+        assert_eq!(
+            hidden(),
+            0,
+            "don't merge different cities in the same country"
+        );
+        second.location_text = first.location_text.clone();
+        second.city = first.city.clone();
+        upsert_job(&connection, &context, &second).unwrap();
+        assert_eq!(hidden(), 1);
+        second.title = "Staff Engineer".to_owned();
+        second.source_url.push_str("?updated=1");
+        assert_eq!(
+            upsert_job(&connection, &context, &second).unwrap(),
+            UpsertOutcome::Updated(second_id)
+        );
+        assert_eq!(hidden(), 0);
+        let date: Option<String> = connection
+            .query_row("SELECT posted_at FROM jobs WHERE id=?1", [id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            date, None,
+            "first seen must not become a fake publication date"
+        );
+        let link: String = connection
+            .query_row(
+                "SELECT source_url FROM jobs WHERE id=?1",
+                [second_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(link, second.source_url);
+    }
+
+    #[test]
+    fn first_live_confirmation_refreshes_seed_content_and_missing_ones_close() {
         let (_directory, connection) = library();
         let context =
             IngestContext::new(&connection, "2026-12-11T00:00:00Z".to_owned()).expect("ctx");
         let mut seed = incoming("1", "Senior Python Engineer");
         seed.source_url = "https://job-boards.greenhouse.io/acme/jobs/1".to_owned();
         let outcome = upsert_job(&connection, &context, &seed).expect("confirm");
-        assert_eq!(outcome, UpsertOutcome::Unchanged(1));
+        assert_eq!(outcome, UpsertOutcome::Updated(1));
+        let description: String = connection
+            .query_row("SELECT description_text FROM jobs WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .expect("live description");
+        assert_eq!(description, seed.description);
+        assert_eq!(
+            upsert_job(&connection, &context, &seed).expect("repeat"),
+            UpsertOutcome::Unchanged(1)
+        );
         let status: String = connection
             .query_row("SELECT status FROM job_meta WHERE job_id = 1", [], |row| {
                 row.get(0)

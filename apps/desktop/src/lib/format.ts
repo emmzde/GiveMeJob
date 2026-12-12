@@ -79,7 +79,9 @@ export function formatRelative(value: string | null | undefined, now: number = D
 export function formatAge(value: string | null | undefined, now: number = Date.now()): string | null {
   const date = parseDate(value);
   if (!date) return null;
-  const diff = Math.max(0, now - date.getTime());
+  const diff = now - date.getTime();
+  // A future date from a provider is not a publication a minute ago.
+  if (diff < 0) return dateFormat().format(date);
   const ru = getActiveLocale() === "ru";
   if (diff < 3_600_000) return ru ? `${Math.max(1, Math.round(diff / 60_000))} мин` : `${Math.max(1, Math.round(diff / 60_000))}m`;
   if (diff < DAY_MS) return ru ? `${Math.round(diff / 3_600_000)} ч` : `${Math.round(diff / 3_600_000)}h`;

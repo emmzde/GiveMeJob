@@ -9,6 +9,7 @@
 
 pub(crate) mod fx;
 pub(crate) mod ingest;
+mod source_migration;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -31,12 +32,9 @@ pub(crate) const LIBRARY_SCHEMA_VERSION: &str = "1";
 pub(crate) const LIBRARY_CATALOG_VERSION: &str = "live-1";
 pub(crate) const LIBRARY_FILE: &str = "library.sqlite";
 
-/// A vacancy that has not been confirmed for this long and was posted earlier than
-/// `STALE_AGE_DAYS` ago is shown as "possibly outdated".
+/// Last seen, not the posting date or last successful source run, determines confidence.
 const STALE_UNCONFIRMED_DAYS: i64 = 14;
-const STALE_AGE_DAYS: i64 = 45;
-/// Himalayas documents a 60-day listing lifetime (expiryDate = pubDate + 60 days).
-pub(crate) const HIMALAYAS_LIFETIME_DAYS: i64 = 60;
+const BASE_SCHEMA: &str = include_str!("../../../../../tools/catalog_export/schema.sql");
 
 const LIBRARY_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS library_meta (
@@ -81,7 +79,7 @@ CREATE TABLE IF NOT EXISTS sync_sources (
   last_updated    INTEGER NOT NULL DEFAULT 0,
   last_closed     INTEGER NOT NULL DEFAULT 0,
   cursor          TEXT,
-  CHECK (kind IN ('himalayas', 'greenhouse', 'lever', 'ashby', 'arbeitnow', 'remoteok', 'jobicy')),
+  CHECK (kind IN ('himalayas', 'greenhouse', 'lever', 'ashby', 'arbeitnow', 'remoteok', 'jobicy', 'jobtech', 'remotive', 'trudvsem')),
   CHECK (origin IN ('builtin', 'seed', 'user')),
   CHECK (enabled IN (0, 1))
 ) STRICT;
@@ -274,13 +272,43 @@ pub(crate) fn build_from_seed(
     seed_frozen_at: &str,
     progress: &BuildProgress<'_>,
 ) -> Result<u64, LibraryFailure> {
+    build_library(
+        Some(seed),
+        destination,
+        seed_catalog_version,
+        seed_frozen_at,
+        progress,
+    )
+}
+
+/// A public install starts with the real local schema and no redistributed jobs.
+/// Registering a source does not start a sync or send any network requests.
+pub(crate) fn build_empty(
+    destination: &Path,
+    progress: &BuildProgress<'_>,
+) -> Result<u64, LibraryFailure> {
+    if destination.exists() {
+        return validate_library(destination);
+    }
+    build_library(None, destination, "none", "", progress)
+}
+
+fn build_library(
+    seed: Option<&Path>,
+    destination: &Path,
+    seed_catalog_version: &str,
+    seed_frozen_at: &str,
+    progress: &BuildProgress<'_>,
+) -> Result<u64, LibraryFailure> {
     let parent = destination.parent().ok_or(LibraryFailure::Io)?;
     fs::create_dir_all(parent).map_err(io_error)?;
     let building = destination.with_extension("sqlite.building");
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let _ = fs::remove_file(PathBuf::from(format!("{}{suffix}", building.display())));
     }
-    copy_with_progress(seed, &building, progress, 0, 20)?;
+    if let Some(seed) = seed {
+        copy_with_progress(seed, &building, progress, 0, 20)?;
+    }
 
     let result = (|| {
         let mut connection = Connection::open(&building).map_err(|_| LibraryFailure::Io)?;
@@ -290,7 +318,16 @@ pub(crate) fn build_from_seed(
             )
             .map_err(sql_error)?;
         let transaction = connection.transaction().map_err(sql_error)?;
+        if seed.is_none() {
+            transaction.execute_batch(BASE_SCHEMA).map_err(sql_error)?;
+        }
         upgrade_seed(&transaction, seed_catalog_version, seed_frozen_at, progress)?;
+        set_meta(
+            &transaction,
+            "library_origin",
+            if seed.is_some() { "seed" } else { "empty" },
+        )
+        .map_err(sql_error)?;
         transaction.commit().map_err(sql_error)?;
         progress(94);
         apply_lifecycle(&connection, now_unix(), &[]).map_err(sql_error)?;
@@ -309,6 +346,9 @@ pub(crate) fn build_from_seed(
     match result {
         Ok(total) => {
             if destination.exists() {
+                if seed.is_none() {
+                    return Err(LibraryFailure::Io);
+                }
                 fs::remove_file(destination).map_err(io_error)?;
             }
             for suffix in ["-wal", "-shm"] {
@@ -369,7 +409,10 @@ fn upgrade_seed(
     progress(86);
     deduplicate_all(transaction)?;
     progress(90);
-    seed_sources(transaction)?;
+    if seed_catalog_version != "none" {
+        seed_sources(transaction)?;
+    }
+    provision_sources(transaction).map_err(sql_error)?;
     transaction
         .execute_batch(&format!("CREATE TRIGGER{triggers}"))
         .map_err(sql_error)?;
@@ -584,7 +627,9 @@ pub(crate) fn board_key_for(source: &str, source_job_id: &str) -> Option<String>
         "greenhouse" | "lever" | "ashby" => source_job_id
             .split_once(':')
             .map(|(board, _)| format!("{source}:{}", board.to_lowercase())),
-        "himalayas" | "arbeitnow" | "remoteok" | "jobicy" => Some(source.to_owned()),
+        "himalayas" | "arbeitnow" | "remoteok" | "jobicy" | "jobtech" | "remotive" | "trudvsem" => {
+            Some(source.to_owned())
+        }
         _ => None,
     }
 }
@@ -596,7 +641,7 @@ fn seed_job_meta(
     let mut insert = transaction
         .prepare(
             "INSERT OR IGNORE INTO job_meta(job_id, status, origin, dedup_key, board_key, first_seen_at)
-             VALUES (?1, 'active', 'seed', ?2, ?3, ?4)",
+             VALUES (?1, 'stale', 'seed', ?2, ?3, ?4)",
         )
         .map_err(sql_error)?;
     let mut statement = transaction
@@ -638,14 +683,35 @@ pub(crate) fn source_priority(source: &str) -> u8 {
 #[derive(Debug, Clone)]
 struct DedupCandidate {
     id: i64,
+    source: String,
+    location: String,
+    mode: Option<String>,
+    employment: Option<String>,
+    body: String,
+    salary: String,
     priority: u8,
     posted: i64,
     status_rank: u8,
 }
 
-fn better(left: &DedupCandidate, right: &DedupCandidate) -> bool {
-    (left.status_rank, left.priority, -left.posted, left.id)
-        < (right.status_rank, right.priority, -right.posted, right.id)
+/// A company/title/country key is only a candidate group. Different cities,
+/// modes or employment types can be independent openings. Distinct source IDs
+/// on the *same* site need corroborating identical content, not just a title.
+fn same_posting(left: &DedupCandidate, right: &DedupCandidate) -> bool {
+    if left.location != right.location
+        || (left.mode.is_some() && right.mode.is_some() && left.mode != right.mode)
+        || (left.employment.is_some()
+            && right.employment.is_some()
+            && left.employment != right.employment)
+    {
+        return false;
+    }
+    left.source != right.source
+        || (!left.body.trim().is_empty()
+            && left.body == right.body
+            && left.salary == right.salary
+            && left.mode == right.mode
+            && left.employment == right.employment)
 }
 
 /// Recomputes duplicate links for every key that has more than one open posting.
@@ -671,10 +737,12 @@ pub(crate) fn deduplicate_all(connection: &Connection) -> Result<(), LibraryFail
 }
 
 pub(crate) fn deduplicate_key(connection: &Connection, key: &str) -> Result<(), LibraryFailure> {
-    let candidates = {
+    let mut candidates = {
         let mut statement = connection
             .prepare(
-                "SELECT meta.job_id, job.source, job.posted_at, meta.status
+                "SELECT meta.job_id, job.source, job.posted_at, meta.status,
+                        job.location_text, job.remote_mode, job.employment_type, job.description_text,
+                        printf('%s|%s|%s|%s', job.salary_min, job.salary_max, job.salary_currency, job.salary_period)
                  FROM job_meta AS meta JOIN jobs AS job ON job.id = meta.job_id
                  WHERE meta.dedup_key = ?1",
             )
@@ -687,6 +755,12 @@ pub(crate) fn deduplicate_key(connection: &Connection, key: &str) -> Result<(), 
                 Ok(DedupCandidate {
                     id: row.get(0)?,
                     priority: source_priority(&source),
+                    source,
+                    location: normalize_key(&row.get::<_, String>(4)?),
+                    mode: row.get(5)?,
+                    employment: row.get(6)?,
+                    body: row.get(7)?,
+                    salary: row.get(8)?,
                     posted: posted.as_deref().and_then(parse_iso8601).unwrap_or(0),
                     status_rank: match status.as_str() {
                         "active" => 0,
@@ -700,34 +774,92 @@ pub(crate) fn deduplicate_key(connection: &Connection, key: &str) -> Result<(), 
             .map_err(sql_error)?;
         rows
     };
-    let open = candidates
-        .iter()
-        .filter(|candidate| candidate.status_rank < 2)
-        .collect::<Vec<_>>();
-    let Some(primary) = open
-        .iter()
-        .copied()
-        .fold(None::<&DedupCandidate>, |best, candidate| match best {
-            Some(current) if !better(candidate, current) => Some(current),
-            _ => Some(candidate),
-        })
-    else {
-        connection
-            .execute(
-                "UPDATE job_meta SET duplicate_of = NULL WHERE dedup_key = ?1",
-                [key],
-            )
-            .map_err(sql_error)?;
-        return Ok(());
-    };
-    connection
-        .execute(
-            "UPDATE job_meta SET duplicate_of = CASE WHEN job_id = ?2 THEN NULL ELSE ?2 END
-             WHERE dedup_key = ?1",
-            params![key, primary.id],
+    candidates.sort_by_key(|c| (c.status_rank, c.priority, -c.posted, c.id));
+    let mut groups: Vec<Vec<&DedupCandidate>> = Vec::new();
+    let mut update = connection
+        .prepare_cached(
+            "UPDATE job_meta SET duplicate_of = ?2 WHERE job_id = ?1 AND duplicate_of IS NOT ?2",
         )
         .map_err(sql_error)?;
+    for candidate in &candidates {
+        let mut primary = None;
+        if let Some(group) = groups.iter_mut().find(|group|
+            // Don't bridge different roles on site B through one generic listing on site A.
+            group.iter().all(|member| same_posting(member, candidate)))
+        {
+            primary = Some(group[0].id);
+            if candidate.status_rank != 2 {
+                group.push(candidate);
+            }
+        } else if candidate.status_rank != 2 {
+            groups.push(vec![candidate]);
+        }
+        update
+            .execute(params![candidate.id, primary])
+            .map_err(sql_error)?;
+    }
     Ok(())
+}
+
+/// No remote reads during installation or migration. Old auto-seeded
+/// connectors have no proof of user consent, so an upgrade must not silently
+/// enable them. Preserve explicit user boards and later source choices.
+fn provision_sources(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+    let policy = transaction.query_row(
+        "SELECT (SELECT value FROM library_meta WHERE key = 'source_policy')",
+        [],
+        |row| row.get::<_, Option<String>>(0),
+    )?;
+    if policy.as_deref() == Some("opt-in-2") {
+        return Ok(());
+    }
+    source_migration::ensure(transaction)?;
+    // A previous live mapper treated Himalayas' last edit as publication.
+    // Only correct imported live rows. Frozen legacy snapshots are unchanged.
+    transaction.execute(
+        "UPDATE jobs SET posted_at = NULL
+         WHERE source='himalayas' AND snapshot_version='sync' AND posted_at IS NOT NULL",
+        [],
+    )?;
+    // Legacy catalogs grouped all openings for one company/title/country.
+    // Re-evaluate those groups once so distinct roles reappear on upgrade.
+    if transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM library_meta WHERE key = 'build_complete' AND value = '1')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        deduplicate_all(transaction).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    }
+    transaction.execute_batch(
+        "CREATE TABLE IF NOT EXISTS source_metrics (
+          source_id TEXT PRIMARY KEY,
+          last_fetched INTEGER,
+          coverage TEXT CHECK (coverage IN ('sample', 'window', 'board')),
+          retry_after_at TEXT
+        ) STRICT;",
+    )?;
+    if policy.is_none() {
+        transaction.execute(
+            "UPDATE sync_sources SET enabled = 0 WHERE origin <> 'user' AND id <> 'jobicy'",
+            [],
+        )?;
+    }
+    let now = now_rfc3339();
+    for (id, label) in [
+        ("jobicy", "Jobicy"),
+        ("himalayas", "Himalayas"),
+        ("remoteok", "Remote OK"),
+        ("jobtech", "Platsbanken · Sweden"),
+        ("remotive", "Remotive"),
+        ("trudvsem", "Работа России"),
+    ] {
+        transaction.execute(
+            "INSERT OR IGNORE INTO sync_sources(id, kind, label, origin, added_at, enabled)
+             VALUES (?1, ?1, ?2, 'builtin', ?3, ?4)",
+            params![id, label, now, i64::from(id == "jobicy")],
+        )?;
+    }
+    set_meta(transaction, "source_policy", "opt-in-2")
 }
 
 fn seed_sources(transaction: &Transaction<'_>) -> Result<(), LibraryFailure> {
@@ -794,58 +926,85 @@ fn seed_sources(transaction: &Transaction<'_>) -> Result<(), LibraryFailure> {
     Ok(())
 }
 
-/// Applies freshness rules. `confirmed_feeds` lists feed sources that completed a
-/// successful sync in this run; their unconfirmed vacancies past the source's
-/// documented lifetime are closed instead of merely marked stale.
+/// A partial or rolling feed is never evidence of closure. Only an explicit
+/// expiry, a status result or a complete employer board can close a vacancy.
 pub(crate) fn apply_lifecycle(
     connection: &Connection,
     now: i64,
-    confirmed_feeds: &[&str],
+    _confirmed_feeds: &[&str],
 ) -> rusqlite::Result<u64> {
     let now_text = unix_to_rfc3339(now);
     let stale_seen_cutoff = unix_to_rfc3339(now - STALE_UNCONFIRMED_DAYS * DAY_SECONDS);
-    let stale_age_cutoff = unix_to_rfc3339(now - STALE_AGE_DAYS * DAY_SECONDS);
-    let mut closed = connection.execute(
+    let closed = connection.execute(
         "UPDATE job_meta SET status = 'closed', closed_at = ?1
-         WHERE status <> 'closed' AND expires_at IS NOT NULL AND expires_at < ?1",
+         WHERE status <> 'closed' AND expires_at IS NOT NULL AND expires_at <= ?1",
         [&now_text],
     )?;
-    if confirmed_feeds.contains(&"himalayas") {
-        let lifetime_cutoff = unix_to_rfc3339(now - HIMALAYAS_LIFETIME_DAYS * DAY_SECONDS);
-        closed += connection.execute(
-            "UPDATE job_meta SET status = 'closed', closed_at = ?1
-             WHERE board_key = 'himalayas' AND status <> 'closed'
-               AND (last_seen_at IS NULL OR last_seen_at < ?2)
-               AND job_id IN (SELECT id FROM jobs WHERE source = 'himalayas' AND (posted_at IS NULL OR posted_at < ?2))",
-            params![now_text, lifetime_cutoff],
+    // Himalayas §113(d): remove a withdrawn listing's public payload.
+    // Leave its opaque library ID and unavailable state in place for personal
+    // references. Never modify user-created notes, applications or favorites.
+    let retired = connection.execute(
+        "UPDATE jobs SET title = '—', title_normalized = '', company = 'Himalayas',
+           company_normalized = '', description_text = '', skills_text = '', search_aliases = '',
+           seniority = NULL, employment_type = NULL, remote_mode = NULL, country = NULL, city = NULL,
+           location_text = '', salary_min = NULL, salary_max = NULL, salary_currency = NULL,
+           salary_period = NULL, salary_usd_year = NULL, posted_at = NULL, apply_url = NULL,
+           source_url = 'https://himalayas.app/#withdrawn-' || id, snapshot_version = 'withdrawn'
+         WHERE source = 'himalayas' AND snapshot_version <> 'withdrawn'
+           AND id IN (SELECT job_id FROM job_meta WHERE board_key = 'himalayas' AND status = 'closed')",
+        [],
+    )?;
+    if retired > 0 {
+        connection.execute(
+            "DELETE FROM job_skills WHERE job_id IN (SELECT id FROM jobs
+             WHERE source = 'himalayas' AND snapshot_version = 'withdrawn')",
+            [],
+        )?;
+        connection.execute(
+            "UPDATE job_meta SET content_hash = NULL WHERE board_key = 'himalayas' AND status = 'closed'", []
         )?;
     }
-    connection.execute(
+    // Himalayas advises daily revalidation because employers can close jobs
+    // early. A limited window is not proof of withdrawal. Stop calling an old
+    // observation active rather than making page views trigger network reads.
+    let stale = connection.execute(
         "UPDATE job_meta SET status = 'stale'
          WHERE status = 'active'
-           AND coalesce(last_seen_at, first_seen_at) < ?1
-           AND job_id IN (SELECT id FROM jobs WHERE posted_at IS NULL OR posted_at < ?2)",
-        params![stale_seen_cutoff, stale_age_cutoff],
+           AND (last_seen_at IS NULL OR last_seen_at < ?1
+                OR (board_key = 'himalayas' AND last_seen_at <= ?2))",
+        params![stale_seen_cutoff, unix_to_rfc3339(now - DAY_SECONDS)],
     )?;
-    connection.execute(
-        "UPDATE job_meta SET status = 'active'
-         WHERE status = 'stale' AND last_seen_at IS NOT NULL AND last_seen_at >= ?1",
-        [&stale_seen_cutoff],
-    )?;
-    if closed > 0 {
+    if closed + stale + retired > 0 {
         repair_closed_primaries(connection)?;
     }
     Ok(closed as u64)
 }
 
-/// When a primary posting closes, promote its best open duplicate.
+/// Expirations still apply when the user never opts into network sync.
+pub(crate) fn age_offline(path: &Path) -> Result<Option<u64>, LibraryFailure> {
+    let mut connection = open_writable(path)?;
+    let tx = connection.transaction().map_err(sql_error)?;
+    provision_sources(&tx).map_err(sql_error)?;
+    apply_lifecycle(&tx, now_unix(), &[]).map_err(sql_error)?;
+    let count = if tx.total_changes() > 0 {
+        bump_revision(&tx).map_err(sql_error)?;
+        Some(visible_job_count(&tx)?)
+    } else {
+        None
+    };
+    tx.commit().map_err(sql_error)?;
+    Ok(count)
+}
+
+/// When a primary posting closes or goes stale, promote its best open duplicate.
 pub(crate) fn repair_closed_primaries(connection: &Connection) -> rusqlite::Result<()> {
     let keys = {
         let mut statement = connection.prepare(
             "SELECT DISTINCT duplicate.dedup_key
              FROM job_meta AS duplicate
              JOIN job_meta AS primary_job ON primary_job.job_id = duplicate.duplicate_of
-             WHERE duplicate.status <> 'closed' AND primary_job.status = 'closed'",
+             WHERE (duplicate.status <> 'closed' AND primary_job.status = 'closed')
+                OR (duplicate.status = 'active' AND primary_job.status = 'stale')",
         )?;
         let rows = statement
             .query_map([], |row| row.get::<_, String>(0))?
@@ -873,8 +1032,7 @@ pub(crate) mod tests_support {
 
     use rusqlite::Connection;
 
-    pub(crate) const FIXTURE_SCHEMA: &str =
-        include_str!("../../../../../tools/catalog_export/schema.sql");
+    pub(crate) const FIXTURE_SCHEMA: &str = super::BASE_SCHEMA;
 
     /// Creates a tiny seed catalog in the exporter's schema.
     pub(crate) fn write_seed(path: &Path) {
@@ -939,6 +1097,44 @@ mod tests {
             .expect("library should build");
         assert_eq!(total, 2, "the aggregator duplicate must be hidden");
         (directory, library)
+    }
+
+    #[test]
+    fn public_library_starts_without_jobs_or_fabricated_sync_dates() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("library.sqlite");
+        assert_eq!(super::build_empty(&path, &|_| {}).expect("build"), 0);
+        assert_eq!(validate_library(&path).expect("valid"), 0);
+        let connection = open_writable(&path).expect("writable");
+        let counts: (i64, i64, i64, i64) = connection.query_row(
+            "SELECT (SELECT count(*) FROM jobs), (SELECT count(*) FROM sync_runs),
+               (SELECT count(*) FROM sync_sources), (SELECT count(*) FROM sync_sources
+                WHERE id = 'jobicy' AND enabled = 1 AND last_attempt_at IS NULL AND last_success_at IS NULL)",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).expect("check");
+        assert_eq!(counts, (0, 0, 6, 1));
+        let enabled: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM sync_sources WHERE enabled = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(enabled, 1, "other sources remain opt-in");
+        for (key, expected) in [
+            ("seed_frozen_at", ""),
+            ("seed_catalog_version", "none"),
+            ("library_origin", "empty"),
+        ] {
+            let value: String = connection
+                .query_row(
+                    "SELECT value FROM library_meta WHERE key = ?1",
+                    [key],
+                    |r| r.get(0),
+                )
+                .expect("meta");
+            assert_eq!(value, expected);
+        }
     }
 
     #[test]

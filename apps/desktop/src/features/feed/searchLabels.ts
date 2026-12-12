@@ -101,5 +101,14 @@ export const locationKindLabels: Readonly<Record<LocationKind, string>> = {
 };
 
 export function formatSourceLabel(source: string): string {
+  switch (source.trim().toLowerCase()) {
+    case "remoteok": return "Remote OK";
+    case "jobtech": return "Platsbanken";
+    case "trudvsem": return "Работа России";
+    case "arbeitnow": return "Arbeitnow";
+    case "jobicy": return "Jobicy";
+    case "himalayas": return "Himalayas";
+    case "remotive": return "Remotive";
+  }
   return source.length === 0 ? source : `${source[0]?.toLocaleUpperCase(getLocaleTag())}${source.slice(1)}`;
 }

@@ -1,18 +1,19 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bell, Database, Download, FolderOpen, Info, RefreshCw, Settings2, Trash2, Wand2 } from "lucide-react";
+import { Bell, Check, ChevronRight, Database, Download, FolderOpen, Info, Keyboard, RefreshCw, Settings2, Wand2 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { useAppUiStore, type SettingsSection, type AppTheme } from "@/app/store/appUiStore";
 import { toast } from "@/app/store/toastStore";
 import { Button } from "@/components/ui/button";
-import { Segmented, Switch, Progress } from "@/components/ui/controls";
+import { Kbd, Segmented, Switch } from "@/components/ui/controls";
 import { Dialog } from "@/components/ui/dialog";
 import { ResourceState } from "@/components/ui/resource";
 import { EmmyProviderSettings } from "@/features/emmy/EmmyProviderSettings";
-import { useAppSettings, useSaveSettings, useSyncStatus, useStartSync } from "@/features/sync/hooks";
-import { formatNumber, formatBytes, formatDateTime, formatRelative } from "@/lib/format";
+import { Sources } from "@/features/settings/Sources";
+import { useAppSettings, useSaveSettings } from "@/features/sync/hooks";
+import { formatBytes, formatDateTime } from "@/lib/format";
 import { t, type AppLocale } from "@/lib/i18n";
 import { openSupportLink } from "@/lib/support";
-import { systemApi as api, systemKeys, SYNC_INTERVALS, type AppSettings, type BackupFile } from "@/lib/system";
+import { systemApi as api, systemKeys, type AppSettings, type BackupFile } from "@/lib/system";
 import { useAction } from "@/lib/useAction";
 
 function Row({ title, hint, children }: { title: string; hint?: string; children: ReactNode }) {
@@ -31,18 +32,25 @@ function General() {
   const ui = useAppUiStore();
   return (
     <>
-      <Row title={t("theme")} hint={t("settingsThemeHint")}>
-        <Segmented<AppTheme>
-          label={t("theme")}
-          value={ui.theme}
-          options={[
-            { value: "system", label: t("themeSystem") },
-            { value: "light", label: t("themeLight") },
-            { value: "dark", label: t("themeDark") },
-          ]}
-          onChange={ui.setTheme}
-        />
-      </Row>
+      <div className="theme-picker" role="group" aria-label={t("theme")}>
+        <h3 className="section-title">{t("theme")}</h3>
+        <p className="setting-description">{t("settingsThemeHint")}</p>
+        <div className="theme-choices">
+          {(["system", "light", "dark"] as AppTheme[]).map((value) => (
+            <button key={value} type="button" aria-pressed={ui.theme === value} onClick={() => ui.setTheme(value)}>
+              <span className="theme-sample" aria-hidden data-scheme={value}>
+                <span />
+                <span />
+                <span />
+              </span>
+              <span className="theme-caption">
+                {ui.theme === value && <Check size={16} aria-hidden />}
+                {t(value === "system" ? "themeSystem" : value === "light" ? "themeLight" : "themeDark")}
+              </span>
+            </button>
+          ))}
+        </div>
+      </div>
       <Row title={t("language")} hint={t("languageDescription")}>
         <Segmented<AppLocale>
           label={t("language")}
@@ -54,141 +62,14 @@ function General() {
           onChange={ui.setLanguage}
         />
       </Row>
-      <Row title={t("keyboardShortcuts")}>
-        <Button onClick={() => ui.setShortcutsOpen(true)}>{t("keyboardShortcuts")}</Button>
-      </Row>
+      <button className="settings-shortcuts" type="button" onClick={() => ui.setShortcutsOpen(true)} aria-keyshortcuts="?">
+        <Keyboard aria-hidden />
+        {t("keyboardShortcuts")}
+        <span className="ml-auto" aria-hidden><Kbd>?</Kbd></span>
+        <ChevronRight aria-hidden />
+      </button>
     </>
   );
-}
-
-function Sources() {
-  const list = useQuery({ queryKey: systemKeys.sources, queryFn: api.listSources });
-  const status = useSyncStatus();
-  const sync = useStartSync();
-  const action = useAction("system");
-  const [filter, setFilter] = useState("");
-  const filtered = (list.data ?? []).filter((s) =>
-    (s.label + " " + s.kind + " " + s.id).toLowerCase().includes(filter.toLowerCase()),
-  );
-  const enabled = filtered.filter((s) => s.enabled).length;
-  const p = status.data?.progress;
-  const run = status.data?.lastRun;
-  const busy = action.busy || status.data?.running;
-  return (
-    <>
-      <ResourceState queries={[status, list]} />
-      <Row
-        title={status.data?.running ? t("syncing") : (formatDateTime(status.data?.lastSuccessAt) ?? t("syncNever"))}
-        hint={run ? tfRun(run.added, run.closed, run.sourcesFailed) : undefined}
-      >
-        {status.data?.running ? (
-          <Button onClick={() => action.run(api.syncCancel)}>{t("cancel")}</Button>
-        ) : (
-          <Button
-            variant="primary"
-            disabled={!list.data?.some((s) => s.enabled) || sync.isPending}
-            onClick={() => sync.mutate()}
-          >
-            <RefreshCw />
-            {t("syncNow")}
-          </Button>
-        )}
-      </Row>
-      {status.data?.running && (
-        <div role="status">
-          {p?.current} {p?.done} / {p?.total}
-          <Progress label={t("syncing")} value={p?.total ? Math.round((p.done / p.total) * 100) : null} />
-        </div>
-      )}
-      <p className="callout">{t("syncExplanation")}</p>
-      <form
-        className="flex gap-2 my-4"
-        onSubmit={(event) => {
-          event.preventDefault();
-          const form = event.currentTarget;
-          const url = String(new FormData(form).get("url"));
-          action.run(
-            () => api.addSource(url.trim()),
-            () => form.reset(),
-          );
-        }}
-      >
-        <input
-          type="url"
-          required
-          className="input flex-1"
-          name="url"
-          aria-label={t("sourceUrl")}
-          placeholder={t("sourceUrl")}
-        />
-        <Button type="submit" disabled={busy}>
-          {t("sourceAdd")}
-        </Button>
-      </form>
-      <div className="flex items-center gap-3">
-        <input
-          className="input flex-1"
-          type="search"
-          placeholder={t("sourceSearch")}
-          aria-label={t("sourceSearch")}
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-        />
-        <span className="muted tabular">
-          {enabled} / {filtered.length}
-        </span>
-        <Button
-          disabled={!filtered.length || busy}
-          onClick={() =>
-            action.run(() =>
-              api.setSourcesEnabled(
-                filtered.map((s) => s.id),
-                enabled !== filtered.length,
-              ),
-            )
-          }
-        >
-          {enabled === filtered.length ? t("disableAll") : t("enableAll")}
-        </Button>
-      </div>
-      {filtered.map((s) => (
-        <Row
-          key={s.id}
-          title={s.label}
-          hint={[
-            s.kind,
-            formatNumber(s.openJobs) + " " + t("vacancyMany"),
-            formatRelative(s.lastSuccessAt) ?? t("syncNever"),
-          ].join(" · ")}
-        >
-          {s.lastError && <span className="badge badge-bad">{s.lastError}</span>}
-          {s.origin === "user" && (
-            <Button
-              icon
-              size="sm"
-              variant="ghost"
-              disabled={busy}
-              aria-label={t("delete") + " " + s.label}
-              onClick={() => action.run(() => api.removeSource(s.id))}
-            >
-              <Trash2 />
-            </Button>
-          )}
-          <Switch
-            label={s.label}
-            checked={s.enabled}
-            disabled={busy}
-            onChange={(v) => action.run(() => api.setSourcesEnabled([s.id], v))}
-          />
-        </Row>
-      ))}
-      {list.data && !filtered.length && <p className="muted py-4">{t("suggestionsEmpty")}</p>}
-    </>
-  );
-}
-
-function tfRun(added: number, closed: number, failed: number) {
-  return [t("addedJobs") + " " + added, t("closedJobs") + " " + closed, t("failedSources") + " " + failed].join(" · ");
 }
 
 function Data() {
@@ -291,7 +172,7 @@ function Data() {
             <Button
               disabled={restore.isPending}
               variant="danger"
-              onClick={() => selected && restore.mutate(selected.path)}
+              onClick={() => selected && restore.mutate(selected)}
             >
               {t("backupRestore")}
             </Button>
@@ -318,12 +199,13 @@ function Updates() {
     mutationFn: api.checkForUpdates,
     onSuccess: (result) => cache.setQueryData(systemKeys.update, result),
   });
+  const current = check.isError || check.isPending || info.isError ? null : info.data;
   return (
     <>
       <ResourceState queries={[info]} />
       <Row
-        title={info.data ? (info.data.available ? t("updateAvailable") : t("upToDate")) : t("updates")}
-        hint={info.data?.latestVersion ?? undefined}
+        title={current ? (current.available ? t("updateAvailable") : t("upToDate")) : t("updates")}
+        hint={current?.latestVersion ?? undefined}
       >
         <Button disabled={check.isPending} onClick={() => check.mutate()}>
           {check.isPending ? t("loading") : t("checkUpdates")}
@@ -334,12 +216,12 @@ function Updates() {
           {t("updateError")}
         </p>
       )}
-      {info.data && (
+      {current && (
         <>
-          <Button onClick={() => action.run(() => api.openReleasePage(info.data!.releaseUrl))}>
+          <Button onClick={() => action.run(() => api.openReleasePage(current.releaseUrl))}>
             {t("releasePage")}
           </Button>
-          <p className="prose whitespace-pre-wrap mt-3">{info.data.notes}</p>
+          <p className="prose whitespace-pre-wrap mt-3">{current.notes}</p>
         </>
       )}
     </>
@@ -361,6 +243,7 @@ function About() {
 }
 
 export function SettingsScreen() {
+  const [switched, setSwitched] = useState(false);
   const section = useAppUiStore((s) => s.settingsSection);
   const open = useAppUiStore((s) => s.openSettings);
   const settings = useAppSettings();
@@ -376,7 +259,7 @@ export function SettingsScreen() {
   ] as const;
   const data = settings.data;
   function toggle(
-    key: Exclude<keyof AppSettings, "onboardingCompleted" | "syncIntervalHours">,
+    key: Exclude<keyof AppSettings, "onboardingCompleted" | "syncIntervalHours" | "syncIntervalMinutes">,
     title: string,
     hint: string,
   ) {
@@ -398,29 +281,7 @@ export function SettingsScreen() {
       case "general":
         return <General />;
       case "sources":
-        return (
-          <>
-            {toggle("syncAuto", t("autoSync"), t("consentSync"))}
-            {data && (
-              <Row title={t("syncInterval")}>
-                <select
-                  aria-label={t("syncInterval")}
-                  className="select"
-                  value={data.syncIntervalHours}
-                  disabled={save.isPending}
-                  onChange={(e) => save.mutate({ ...data, syncIntervalHours: Number(e.target.value) })}
-                >
-                  {SYNC_INTERVALS.map((n) => (
-                    <option key={n} value={n}>
-                      {n} {t("hours")}
-                    </option>
-                  ))}
-                </select>
-              </Row>
-            )}
-            <Sources />
-          </>
-        );
+        return <Sources settings={data} saving={save.isPending} onSave={save.mutate} />;
       case "notifications":
         return (
           <>
@@ -451,6 +312,7 @@ export function SettingsScreen() {
   return (
     <section className="screen">
       <header className="screen-header">
+        <Settings2 size={18} aria-hidden />
         <h1 className="screen-title">{t("navSettings")}</h1>
       </header>
       <div className="settings-layout">
@@ -460,14 +322,17 @@ export function SettingsScreen() {
               key={id}
               className="nav-item"
               aria-current={id === section ? "page" : undefined}
-              onClick={() => open(id)}
+              onClick={() => {
+                if (id !== section) setSwitched(true);
+                open(id);
+              }}
             >
               <Icon aria-hidden />
               {label}
             </button>
           ))}
         </nav>
-        <div className="settings-main" key={section}>
+        <div className="settings-main" key={section} data-handoff={switched}>
           <div className="max-w-[840px] mx-auto">
             <h2 className="subheading">{options.find((o) => o[0] === section)?.[2]}</h2>
             <ResourceState queries={[settings]} />

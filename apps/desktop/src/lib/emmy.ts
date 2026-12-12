@@ -33,6 +33,7 @@ export const llmErrorSchema = z.discriminatedUnion("code", [
   z.object({ code: z.literal("schema") }).strict(),
   z.object({ code: z.literal("unavailable") }).strict(),
   z.object({ code: z.literal("tool_limit") }).strict(),
+  z.object({ code: z.literal("source_restricted") }).strict(),
   z.object({ code: z.literal("invalid_request") }).strict(),
   z.object({ code: z.literal("local") }).strict(),
 ]);
@@ -131,6 +132,7 @@ const emmyToolResultSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("get_match_breakdown"),
     jobId: jobIdSchema,
+    source: z.string().optional(),
     breakdown: matchBreakdownSchema.nullable(),
   }).strict(),
   z.object({ type: z.literal("set_shortlist"), preview: shortlistPreviewSchema }).strict(),
@@ -205,7 +207,10 @@ export const emmyConfigurationSchema = z
       baseUrl: z.string().url().max(2_048),
       model: z.string().trim().min(1).max(200),
       keyConfigured: z.boolean(),
-    }).strict().nullable(),
+    }).strict().or(
+      // A blocked, outdated connection can be reset without showing its private URL.
+      z.object({ baseUrl: z.literal(""), model: z.literal(""), keyConfigured: z.literal(false) }).strict(),
+    ).nullable(),
   })
   .strict();
 const emmyStateEventSchema = z
@@ -245,11 +250,23 @@ const confirmationRequestSchema = z.object({
   confirmationId: localIdSchema,
   confirmed: z.boolean(),
 }).strict();
-const providerKeySchema = z.string().trim().min(8).max(512);
+export function isEmmyEndpoint(value: string): boolean {
+  try {
+    const raw = value.trim();
+    if (/[\s\\@?#]/u.test(raw) || !/^https?:\/\//iu.test(raw)) return false;
+    const url = new URL(raw);
+    const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+    return url.protocol === "https:" || (local && url.protocol === "http:");
+  } catch {
+    return false;
+  }
+}
+
+const providerKeySchema = z.string().trim().min(8).max(512).regex(/^[!-~]+$/u);
 const customApiRequestSchema = z.object({
-  baseUrl: z.string().trim().url().max(2_048).refine((value) => /^https?:\/\//u.test(value)),
+  baseUrl: z.string().trim().url().max(2_048).refine(isEmmyEndpoint),
   model: z.string().trim().min(1).max(200),
-  key: z.string().trim().max(512),
+  key: z.string().trim().max(512).regex(/^[!-~]*$/u),
   replaceKey: z.boolean(),
 }).strict();
 
@@ -307,12 +324,12 @@ export function createEmmyApi(adapter: TauriAdapter): EmmyApi {
       return invokeValidated("emmy_configuration", emmyConfigurationSchema);
     },
     async setProviderKey(provider, key) {
-      const request = { provider: emmyProviderSchema.parse(provider), key: providerKeySchema.parse(key) };
+      const request = { provider: emmyBuiltInProviderSchema.parse(provider), key: providerKeySchema.parse(key) };
       if (!adapter.isAvailable()) throw { code: "unavailable" } satisfies LlmError;
       return invokeValidated("emmy_set_provider_key", emmyConfigurationSchema, { request });
     },
     async clearProviderKey(provider) {
-      const request = { provider: emmyProviderSchema.parse(provider) };
+      const request = { provider: emmyBuiltInProviderSchema.parse(provider) };
       if (!adapter.isAvailable()) throw { code: "unavailable" } satisfies LlmError;
       return invokeValidated("emmy_clear_provider_key", emmyConfigurationSchema, { request });
     },

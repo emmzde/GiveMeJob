@@ -126,11 +126,15 @@ pub(crate) struct StoredResume {
 /// Reads and extracts text from a resume file chosen by the user.
 pub(crate) fn extract_text(path: &Path) -> Result<(ResumeFormat, String), IpcError> {
     let format = ResumeFormat::from_path(path).ok_or(IpcError::InvalidQuery)?;
-    let metadata = std::fs::metadata(path).map_err(|_| IpcError::NotFound)?;
+    let file = std::fs::File::open(path).map_err(|_| IpcError::NotFound)?;
+    let metadata = file.metadata().map_err(|_| IpcError::NotFound)?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_RESUME_BYTES {
         return Err(IpcError::InvalidQuery);
     }
-    let bytes = std::fs::read(path).map_err(|_| IpcError::NotFound)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_RESUME_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| IpcError::InvalidQuery)?;
     let text = extract_text_from_bytes(format, &bytes)?;
     Ok((format, text))
 }
@@ -139,23 +143,58 @@ pub(crate) fn extract_text_from_bytes(
     format: ResumeFormat,
     bytes: &[u8],
 ) -> Result<String, IpcError> {
+    if bytes.is_empty() || bytes.len() as u64 > MAX_RESUME_BYTES {
+        return Err(IpcError::InvalidQuery);
+    }
     let raw = match format {
-        ResumeFormat::Txt => String::from_utf8_lossy(bytes).into_owned(),
+        ResumeFormat::Txt => plain_text(bytes)?,
         ResumeFormat::Docx => docx_text(bytes)?,
         ResumeFormat::Pdf => {
-            let owned = bytes.to_vec();
             // pdf-extract can panic on malformed files; treat that as unreadable input.
-            std::panic::catch_unwind(move || pdf_extract::extract_text_from_mem(&owned))
+            std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(bytes))
                 .map_err(|_| IpcError::InvalidQuery)?
                 .map_err(|_| IpcError::InvalidQuery)?
         }
     };
     let cleaned = clean_extracted(&raw);
+    if cleaned.is_empty() {
+        return Err(IpcError::InvalidQuery);
+    }
     Ok(cleaned.chars().take(MAX_RESUME_TEXT_CHARS).collect())
+}
+
+fn plain_text(bytes: &[u8]) -> Result<String, IpcError> {
+    // Windows text editors can export UTF-16. Never silently convert a
+    // mislabeled binary file into a résumé full of replacement characters.
+    if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+        let little = bytes[0] == 0xff;
+        let units = bytes[2..].chunks_exact(2);
+        if !units.remainder().is_empty() {
+            return Err(IpcError::InvalidQuery);
+        }
+        let units = units
+            .map(|pair| {
+                let unit = [pair[0], pair[1]];
+                if little {
+                    u16::from_le_bytes(unit)
+                } else {
+                    u16::from_be_bytes(unit)
+                }
+            })
+            .collect::<Vec<_>>();
+        return String::from_utf16(&units).map_err(|_| IpcError::InvalidQuery);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| IpcError::InvalidQuery)?;
+    if text.contains('\0') {
+        return Err(IpcError::InvalidQuery);
+    }
+    Ok(text.trim_start_matches('\u{feff}').to_owned())
 }
 
 fn clean_extracted(raw: &str) -> String {
     let normalized = raw
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
         .replace('\u{0}', "")
         .replace(['\u{2022}', '\u{25cf}', '\u{25aa}', '\u{f0b7}'], "•")
         .replace('\u{00ad}', "");
@@ -174,12 +213,16 @@ fn docx_text(bytes: &[u8]) -> Result<String, IpcError> {
     let mut xml = String::new();
     document
         .by_ref()
-        .take(MAX_DOCX_XML_BYTES)
+        .take(MAX_DOCX_XML_BYTES + 1)
         .read_to_string(&mut xml)
         .map_err(|_| IpcError::InvalidQuery)?;
+    if xml.len() as u64 > MAX_DOCX_XML_BYTES {
+        return Err(IpcError::InvalidQuery);
+    }
     let mut reader = Reader::from_str(&xml);
     let mut output = String::with_capacity(xml.len() / 4);
     let mut in_text = false;
+    let mut complete_document = false;
     loop {
         match reader.read_event() {
             Ok(Event::Start(element)) => match element.local_name().as_ref() {
@@ -194,6 +237,7 @@ fn docx_text(bytes: &[u8]) -> Result<String, IpcError> {
                 _ => {}
             },
             Ok(Event::End(element)) => match element.local_name().as_ref() {
+                b"document" => complete_document = true,
                 b"t" => in_text = false,
                 b"p" => output.push('\n'),
                 b"tc" => output.push('\t'),
@@ -202,7 +246,13 @@ fn docx_text(bytes: &[u8]) -> Result<String, IpcError> {
             Ok(Event::Text(text)) if in_text => {
                 output.push_str(&text.unescape().map_err(|_| IpcError::InvalidQuery)?);
             }
-            Ok(Event::Eof) => break,
+            Ok(Event::CData(text)) if in_text => {
+                output.push_str(
+                    std::str::from_utf8(text.as_ref()).map_err(|_| IpcError::InvalidQuery)?,
+                );
+            }
+            Ok(Event::Eof) if complete_document && !in_text => break,
+            Ok(Event::Eof) => return Err(IpcError::InvalidQuery),
             Ok(_) => {}
             Err(_) => return Err(IpcError::InvalidQuery),
         }
@@ -240,7 +290,9 @@ impl Section {
 }
 
 fn heading(line: &str) -> Option<Section> {
-    let trimmed = line.trim().trim_end_matches(':').trim();
+    // Accept section headings from both Markdown and text-layer PDF exports.
+    let trimmed = line
+        .trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '#' | '*' | '_' | ':' | '•'));
     if trimmed.is_empty() || trimmed.chars().count() > 40 {
         return None;
     }
@@ -355,62 +407,63 @@ fn heading(line: &str) -> Option<Section> {
     )
 }
 
+const MONTHS: [(&[&str], u32); 12] = [
+    (
+        &["jan", "january", "янв", "январь", "января", "jän", "januar"],
+        1,
+    ),
+    (
+        &["feb", "february", "фев", "февраль", "февраля", "februar"],
+        2,
+    ),
+    (&["mar", "march", "мар", "март", "марта", "märz"], 3),
+    (&["apr", "april", "апр", "апрель", "апреля"], 4),
+    (&["may", "май", "мая", "mai"], 5),
+    (&["jun", "june", "июн", "июнь", "июня", "juni"], 6),
+    (&["jul", "july", "июл", "июль", "июля", "juli"], 7),
+    (&["aug", "august", "авг", "август", "августа"], 8),
+    (
+        &[
+            "sep",
+            "sept",
+            "september",
+            "сен",
+            "сент",
+            "сентябрь",
+            "сентября",
+        ],
+        9,
+    ),
+    (
+        &[
+            "oct",
+            "october",
+            "окт",
+            "октябрь",
+            "октября",
+            "okt",
+            "oktober",
+        ],
+        10,
+    ),
+    (&["nov", "november", "ноя", "нояб", "ноябрь", "ноября"], 11),
+    (
+        &[
+            "dec",
+            "december",
+            "дек",
+            "декабрь",
+            "декабря",
+            "dez",
+            "dezember",
+        ],
+        12,
+    ),
+];
+
 fn month_number(token: &str) -> Option<u32> {
     let key = token.to_lowercase();
     let key = key.trim_end_matches('.');
-    const MONTHS: [(&[&str], u32); 12] = [
-        (
-            &["jan", "january", "янв", "январь", "января", "jän", "januar"],
-            1,
-        ),
-        (
-            &["feb", "february", "фев", "февраль", "февраля", "februar"],
-            2,
-        ),
-        (&["mar", "march", "мар", "март", "марта", "märz"], 3),
-        (&["apr", "april", "апр", "апрель", "апреля"], 4),
-        (&["may", "май", "мая", "mai"], 5),
-        (&["jun", "june", "июн", "июнь", "июня", "juni"], 6),
-        (&["jul", "july", "июл", "июль", "июля", "juli"], 7),
-        (&["aug", "august", "авг", "август", "августа"], 8),
-        (
-            &[
-                "sep",
-                "sept",
-                "september",
-                "сен",
-                "сент",
-                "сентябрь",
-                "сентября",
-            ],
-            9,
-        ),
-        (
-            &[
-                "oct",
-                "october",
-                "окт",
-                "октябрь",
-                "октября",
-                "okt",
-                "oktober",
-            ],
-            10,
-        ),
-        (&["nov", "november", "ноя", "нояб", "ноябрь", "ноября"], 11),
-        (
-            &[
-                "dec",
-                "december",
-                "дек",
-                "декабрь",
-                "декабря",
-                "dez",
-                "dezember",
-            ],
-            12,
-        ),
-    ];
     MONTHS
         .iter()
         .find(|(names, _)| names.contains(&key))
@@ -420,11 +473,17 @@ fn month_number(token: &str) -> Option<u32> {
 fn date_range_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
-        let month = r"[A-Za-zА-Яа-яёЁä]{3,9}\.?";
+        // A free-form word here eats "Engineer" in "Engineer 2019 - 2022".
+        let month_names = MONTHS
+            .iter()
+            .flat_map(|(names, _)| names.iter().copied())
+            .collect::<Vec<_>>()
+            .join("|");
+        let month = format!(r"(?:{month_names})\.?");
         let date = format!(r"(?:{month}\s+\d{{4}}\b|\d{{1,2}}[./]\d{{4}}\b|\d{{4}}[-./]\d{{1,2}}\b|\d{{4}}\b)");
         let present = r"(?:present|current|now|today|ongoing|till date|to date|настоящее время|по настоящее время|н\.?\s?в\.?|сейчас|наст\.?\s?время|heute)";
         Regex::new(&format!(
-            r"(?i)(?P<start>{date})\s*(?:[-–—]+|to|until|till|по|bis)\s*(?P<end>{date}|{present})"
+            r"(?i)\b(?P<start>{date})\s*(?:[-–—]+|to|until|till|по|bis)\s*(?P<end>{date}|(?P<present>{present}))"
         ))
         .expect("date range regex is valid")
     })
@@ -649,13 +708,23 @@ pub(crate) fn parse_resume(text: &str) -> ParsedResume {
             assigned.push((Section::Other, *line, true));
             continue;
         }
+        if let Some((found, content)) = line
+            .split_once(':')
+            .and_then(|(key, content)| heading(key).map(|found| (found, content.trim())))
+        {
+            section = found;
+            sections.insert(found.name().to_owned());
+            assigned.push((section, content, false));
+            continue;
+        }
         assigned.push((section, *line, false));
     }
     let has_experience_section = sections.contains("experience");
 
-    // Experience: every date range inside the experience section (or anywhere when
-    // the resume has no headings) becomes an entry.
-    let (current_year, current_month) = now_year_month();
+    // Without an explicit heading, only consider the introductory block.
+    // Dates under education, certificates and personal projects are not employment.
+    let today = now_year_month();
+    let mut review_dates = false;
     let mut experience = Vec::new();
     for (index, (section, line, is_heading)) in assigned.iter().enumerate() {
         if *is_heading || line.is_empty() {
@@ -664,7 +733,8 @@ pub(crate) fn parse_resume(text: &str) -> ParsedResume {
         let eligible = if has_experience_section {
             *section == Section::Experience
         } else {
-            !matches!(section, Section::Education | Section::Certifications)
+            matches!(section, Section::Header | Section::Summary)
+                && !(is_institution(line) && education_level(line).is_some())
         };
         if !eligible {
             continue;
@@ -676,20 +746,28 @@ pub(crate) fn parse_resume(text: &str) -> ParsedResume {
             .name("start")
             .and_then(|value| parse_date(value.as_str(), false))
         else {
+            review_dates = true;
             continue;
         };
         let end_text = captures
             .name("end")
             .map(|value| value.as_str())
             .unwrap_or_default();
-        let current = parse_date(end_text, true).is_none();
+        let current = captures.name("present").is_some();
         let end = if current {
-            (current_year, current_month)
+            today
+        } else if let Some(end) = parse_date(end_text, true) {
+            end
         } else {
-            parse_date(end_text, true).unwrap_or((current_year, current_month))
-        };
-        if end < start {
+            review_dates = true;
             continue;
+        };
+        if end < start || start > today {
+            review_dates = true;
+            continue;
+        }
+        if end > today && (end.0 > today.0 || end_text.len() > 4) {
+            review_dates = true;
         }
         let whole = captures.get(0).map(|value| value.range()).unwrap_or(0..0);
         let remainder =
@@ -700,7 +778,13 @@ pub(crate) fn parse_resume(text: &str) -> ParsedResume {
             let previous = (0..index)
                 .rev()
                 .map(|position| &assigned[position])
-                .filter(|(_, text, heading)| !heading && !text.is_empty())
+                .take_while(|(part, text, heading)| {
+                    !heading
+                        && part == section
+                        && !text.starts_with('•')
+                        && !date_range_regex().is_match(text)
+                })
+                .filter(|(_, text, _)| !text.is_empty())
                 .take(2)
                 .map(|(_, text, _)| *text)
                 .collect::<Vec<_>>();
@@ -726,7 +810,7 @@ pub(crate) fn parse_resume(text: &str) -> ParsedResume {
             start: format!("{:04}-{:02}", start.0, start.1),
             end: (!current).then(|| format!("{:04}-{:02}", end.0, end.1)),
             current,
-            months: months_between(start, end),
+            months: months_between(start, end.min(today)),
         });
     }
 
@@ -739,7 +823,8 @@ pub(crate) fn parse_resume(text: &str) -> ParsedResume {
                 .end
                 .as_deref()
                 .and_then(|value| parse_date(value, true))
-                .unwrap_or((current_year, current_month));
+                .unwrap_or(today)
+                .min(today);
             Some((start.0 * 12 + start.1 as i32, end.0 * 12 + end.1 as i32))
         })
         .collect::<Vec<_>>();
@@ -767,7 +852,21 @@ pub(crate) fn parse_resume(text: &str) -> ParsedResume {
     let mut pending: Option<EducationEntry> = None;
     for line in &education_lines {
         let level = education_level(line);
-        let institution = is_institution(line).then(|| line.to_string());
+        let without_dates = year_regex().replace_all(line, "");
+        let separated = [", ", " | ", " — ", " – ", " at ", " - "]
+            .iter()
+            .find_map(|separator| {
+                let (left, right) = without_dates.split_once(separator)?;
+                if is_institution(left) && education_level(right).is_some() {
+                    Some((right, left))
+                } else if is_institution(right) && education_level(left).is_some() {
+                    Some((left, right))
+                } else {
+                    None
+                }
+            });
+        let (degree, school) = separated.unwrap_or((&without_dates, &without_dates));
+        let institution = is_institution(school).then(|| non_empty(school)).flatten();
         let year = year_regex()
             .find_iter(line)
             .filter_map(|value| value.as_str().parse::<u32>().ok())
@@ -794,10 +893,10 @@ pub(crate) fn parse_resume(text: &str) -> ParsedResume {
         });
         if level.is_some() {
             entry.level = level;
-            entry.degree = non_empty(&year_regex().replace_all(line, ""));
+            entry.degree = non_empty(degree);
         }
         if institution.is_some() && entry.institution.is_none() {
-            entry.institution = non_empty(&year_regex().replace_all(line, ""));
+            entry.institution = institution;
         }
         if year.is_some() {
             entry.year = year;
@@ -882,6 +981,12 @@ pub(crate) fn parse_resume(text: &str) -> ParsedResume {
     };
 
     let mut warnings = Vec::new();
+    if text.chars().count() >= MAX_RESUME_TEXT_CHARS {
+        warnings.push("text_limit".to_owned());
+    }
+    if review_dates {
+        warnings.push("review_dates".to_owned());
+    }
     let word_count = u32::try_from(text.split_whitespace().count()).unwrap_or(u32::MAX);
     if word_count < 40 {
         warnings.push("little_text".to_owned());
@@ -1011,11 +1116,28 @@ mod tests {
 
     #[test]
     fn real_pdf_and_docx_files_parse_end_to_end() {
+        use crate::{documents, user::UserStore};
+
         const PDF: &[u8] = include_bytes!("../../../../tests/fixtures/resumes/resume-sample.pdf");
         const DOCX: &[u8] = include_bytes!("../../../../tests/fixtures/resumes/resume-sample.docx");
-        for (format, bytes) in [(ResumeFormat::Pdf, PDF), (ResumeFormat::Docx, DOCX)] {
-            let text = extract_text_from_bytes(format, bytes).expect("fixture should extract");
+        let directory = tempfile::tempdir().expect("temp");
+        let store = UserStore::for_test(directory.path().join("user.sqlite"));
+        let connection = store.connection().expect("connection");
+        for (name, expected, bytes) in [
+            ("CV.PDF", ResumeFormat::Pdf, PDF),
+            ("CV.docx", ResumeFormat::Docx, DOCX),
+        ] {
+            let path = directory.path().join(name);
+            std::fs::write(&path, bytes).expect("write synthetic fixture");
+            let (format, text) = super::extract_text(&path).expect("fixture should extract");
+            assert_eq!(format, expected);
             let parsed = parse_resume(&text);
+            let saved =
+                documents::save_resume(&connection, name, format, &text, &parsed).expect("save");
+            assert_eq!(
+                documents::primary_resume(&connection).expect("read back"),
+                Some(saved)
+            );
             assert_eq!(
                 parsed.experience.len(),
                 2,
@@ -1038,11 +1160,65 @@ mod tests {
             );
             assert_eq!(parsed.languages, vec!["English", "German"], "{format:?}");
         }
+        assert_eq!(documents::list_resumes(&connection).expect("list").len(), 2);
         let docx = extract_text_from_bytes(ResumeFormat::Docx, DOCX).expect("docx");
         assert!(
             docx.contains("Rust, Terraform"),
             "table cells are extracted"
         );
+    }
+
+    #[test]
+    fn inline_sections_and_dates_do_not_count_projects_or_overlapping_work_twice() {
+        let parsed = parse_resume(
+            "## Experience\nDeveloper at Acme 2019 - 2021\nAnalyst | Other 2020 - 2022\n\
+             Projects: Coursework 2012 - 2017\nEducation: BSc Maths, Test University, 2018\n\
+             Skills: Python, SQL",
+        );
+        assert_eq!(parsed.experience.len(), 2);
+        assert_eq!(parsed.experience[0].company.as_deref(), Some("Acme"));
+        assert_eq!(parsed.total_experience_years, Some(4.0));
+        assert_eq!(parsed.education[0].degree.as_deref(), Some("BSc Maths"));
+        assert_eq!(
+            parsed.education[0].institution.as_deref(),
+            Some("Test University")
+        );
+        assert_eq!(parsed.education[0].year, Some(2018));
+        let student =
+            parse_resume("Projects\nDemo app 2018 - 2020\nEducation: BSc, Test University");
+        assert!(student.experience.is_empty());
+    }
+
+    #[test]
+    fn invalid_month_and_future_dates_are_not_current_employment() {
+        let parsed = parse_resume("Опыт работы:\nАналитик 2019 - 13/2021\nИнженер 2097 - 2099");
+        assert!(parsed.experience.is_empty());
+        assert!(parsed.total_experience_years.is_none());
+        assert!(parsed.warnings.iter().any(|w| w == "review_dates"));
+    }
+
+    #[test]
+    fn empty_corrupt_and_oversized_input_are_rejected_and_utf16_is_readable() {
+        let bytes = "\u{feff}Навыки:\rSQL"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            extract_text_from_bytes(ResumeFormat::Txt, &bytes).expect("UTF-16LE"),
+            "Навыки:\nSQL"
+        );
+        for bytes in [&b"  "[..], b"\xff\xfe\x41", b"\x80", b"bad\0file"] {
+            assert!(extract_text_from_bytes(ResumeFormat::Txt, bytes).is_err());
+        }
+        let oversized = vec![0_u8; super::MAX_RESUME_BYTES as usize + 1];
+        assert!(extract_text_from_bytes(ResumeFormat::Docx, &oversized).is_err());
+        let long = "ю".repeat(super::MAX_RESUME_TEXT_CHARS + 10);
+        let limited = extract_text_from_bytes(ResumeFormat::Txt, long.as_bytes()).expect("limited");
+        assert_eq!(limited.chars().count(), super::MAX_RESUME_TEXT_CHARS);
+        assert!(parse_resume(&limited)
+            .warnings
+            .iter()
+            .any(|w| w == "text_limit"));
     }
 
     #[test]

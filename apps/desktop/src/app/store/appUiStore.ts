@@ -17,7 +17,10 @@ interface AppUiState {
   welcomeCompleted: boolean;
   selectedId: JobId | null;
   detailOpen: boolean;
+  sidebarCollapsed: boolean;
+  activeSearchId: string | null;
   emmyOpen: boolean;
+  emmyExpanded: boolean;
   theme: AppTheme;
   language: AppLocale;
   commandPaletteOpen: boolean;
@@ -33,6 +36,7 @@ interface AppUiState {
   setScreen(screen: AppScreen): void;
   selectJob(selectedId: JobId | null): void;
   setDetailOpen(open: boolean): void;
+  toggleSidebar(): void;
   setEmmyOpen(open: boolean): void;
   toggleEmmy(): void;
   setTheme(theme: AppTheme): void;
@@ -90,6 +94,7 @@ type InitialState = Omit<
   | "setScreen"
   | "selectJob"
   | "setDetailOpen"
+  | "toggleSidebar"
   | "setEmmyOpen"
   | "toggleEmmy"
   | "setTheme"
@@ -112,7 +117,10 @@ function initialState(): InitialState {
     welcomeCompleted: readStorage(welcomeStorageKey) === "1",
     selectedId: null,
     detailOpen: true,
+    sidebarCollapsed: readStorage("givemejob.sidebar-collapsed") === "1",
+    activeSearchId: null,
     emmyOpen: false,
+    emmyExpanded: false,
     theme: readStoredTheme(),
     language: readStoredLanguage(),
     commandPaletteOpen: false,
@@ -136,14 +144,20 @@ export const useAppUiStore = create<AppUiState>((set) => ({
   setScreen: (screen) =>
     set((state) => ({
       screen,
+      emmyExpanded: false,
       applicationId: null,
       newApplicationOpen: false,
       ...(screen === "studio" ? { studio: { ...state.studio, jobId: state.selectedId } } : {}),
     })),
   selectJob: (selectedId) => set({ selectedId, detailOpen: selectedId !== null ? true : false }),
+  toggleSidebar: () =>
+    set(({ sidebarCollapsed }) => {
+      writeStorage("givemejob.sidebar-collapsed", sidebarCollapsed ? "0" : "1");
+      return { sidebarCollapsed: !sidebarCollapsed };
+    }),
   setDetailOpen: (detailOpen) => set({ detailOpen }),
-  setEmmyOpen: (emmyOpen) => set({ emmyOpen }),
-  toggleEmmy: () => set((state) => ({ emmyOpen: !state.emmyOpen })),
+  setEmmyOpen: (emmyOpen) => set({ emmyOpen, emmyExpanded: false }),
+  toggleEmmy: () => set((state) => ({ emmyOpen: !state.emmyOpen, emmyExpanded: false })),
   setTheme: (theme) => {
     writeStorage(themeStorageKey, theme);
     set({ theme });
@@ -164,10 +178,18 @@ export const useAppUiStore = create<AppUiState>((set) => ({
   clearCompare: () => set({ compareIds: [], compareOpen: false }),
   setCompareOpen: (compareOpen) => set({ compareOpen }),
   openApplication: (applicationId) => set({ applicationId }),
-  openStudio: (tool, jobId = null) => set({ screen: "studio", studio: { tool, jobId }, applicationId: null }),
-  openSettings: (settingsSection) => set({ screen: "settings", settingsSection, applicationId: null }),
+  openStudio: (tool, jobId = null) =>
+    set({ screen: "studio", emmyExpanded: false, studio: { tool, jobId }, applicationId: null }),
+  openSettings: (settingsSection) =>
+    set({ screen: "settings", emmyExpanded: false, settingsSection, applicationId: null }),
   runSearch: (draft, savedSearchId = null) =>
-    set({ screen: "search", pendingSearch: { draft, savedSearchId }, applicationId: null }),
+    set({
+      screen: "search",
+      emmyExpanded: false,
+      activeSearchId: savedSearchId,
+      pendingSearch: { draft, savedSearchId },
+      applicationId: null,
+    }),
   consumePendingSearch: () => set({ pendingSearch: null }),
 }));
 

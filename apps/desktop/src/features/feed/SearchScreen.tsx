@@ -1,6 +1,15 @@
 import { useQueryClient } from "@tanstack/react-query";
 import type { InfiniteData } from "@tanstack/react-query";
-import { BellPlus, Columns3, RotateCcw, Search, X } from "lucide-react";
+import {
+  ArrowDownWideNarrow,
+  BellPlus,
+  BookmarkCheck,
+  CornerDownLeft,
+  PanelRight,
+  RotateCcw,
+  Search,
+  X,
+} from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 
@@ -9,6 +18,7 @@ import { toast } from "@/app/store/toastStore";
 import { Button } from "@/components/ui/button";
 import { Kbd, Progress } from "@/components/ui/controls";
 import { useTrackJob } from "@/features/board/hooks";
+import { CompareTray } from "@/features/compare/CompareTray";
 import { catalogStageLabel, isCatalogReady, isCatalogWorking } from "@/features/catalog/catalogStatus";
 import type { CatalogViewState } from "@/features/catalog/catalogStatus";
 import { Feed } from "@/features/feed/components/Feed";
@@ -21,11 +31,13 @@ import type { SearchDraft } from "@/features/feed/searchDraft";
 import { searchSortLabels } from "@/features/feed/searchLabels";
 import { flattenUniqueJobs } from "@/features/feed/searchPages";
 import { JobDetail } from "@/features/job/components/JobDetail";
-import { useSyncStatus } from "@/features/sync/hooks";
+import { useStartSync, useSyncStatus } from "@/features/sync/hooks";
+import { jobText } from "@/features/sync/presentation";
+import { MAX_QUERY_LENGTH } from "@/lib/catalog";
 import type { CatalogStatus, JobSearchPage, SearchCursor, SearchQuery, SearchSort } from "@/lib/catalog";
-import { formatNumber, formatRelative } from "@/lib/format";
-import { t, tf } from "@/lib/i18n";
-import { isEditableTarget } from "@/lib/keyboard";
+import { formatDate, formatNumber, plural } from "@/lib/format";
+import { t } from "@/lib/i18n";
+import { isEditableTarget, shortcutKey } from "@/lib/keyboard";
 
 interface SearchScreenProps {
   active: boolean;
@@ -46,18 +58,22 @@ export function SearchScreen({ active, catalog, recoverCatalog, isRecovering }: 
   const [retainedQuery, setRetainedQuery] = useState<SearchQuery | null>(null);
   const [interacted, setInteracted] = useState(false);
   const [saveOpen, setSaveOpen] = useState(false);
-  const [activeSavedSearch, setActiveSavedSearch] = useState<string | null>(null);
+  const activeSavedSearch = useAppUiStore((state) => state.activeSearchId);
+  function setActiveSavedSearch(activeSearchId: string | null) {
+    useAppUiStore.setState({ activeSearchId });
+  }
+  const layoutRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const queryClient = useQueryClient();
   const selectedId = useAppUiStore((state) => state.selectedId);
   const detailOpen = useAppUiStore((state) => state.detailOpen);
   const setDetailOpen = useAppUiStore((state) => state.setDetailOpen);
-  const compareIds = useAppUiStore((state) => state.compareIds);
-  const clearCompare = useAppUiStore((state) => state.clearCompare);
-  const setCompareOpen = useAppUiStore((state) => state.setCompareOpen);
   const consumePendingSearch = useAppUiStore((state) => state.consumePendingSearch);
   const track = useTrackJob();
-  const sync = useSyncStatus();
+  const sync = useStartSync();
+  const syncStatus = useSyncStatus().data;
+  const openSettings = useAppUiStore((state) => state.openSettings);
+  const selectJob = useAppUiStore((state) => state.selectJob);
   const ready = isCatalogReady(catalog);
   const working = isCatalogWorking(catalog);
   const search = useSearchPage(committedQuery, ready);
@@ -97,7 +113,6 @@ export function SearchScreen({ active, catalog, recoverCatalog, isRecovering }: 
       useAppUiStore.subscribe(({ pendingSearch }, previous) => {
         if (!pendingSearch || previous.pendingSearch === pendingSearch) return;
         setDraft(pendingSearch.draft);
-        setActiveSavedSearch(pendingSearch.savedSearchId);
         commit(pendingSearch.draft, false);
         consumePendingSearch();
         if (pendingSearch.savedSearchId === null && pendingSearch.draft.text === "") {
@@ -108,33 +123,44 @@ export function SearchScreen({ active, catalog, recoverCatalog, isRecovering }: 
   );
 
   useEffect(() => {
-    if (pages.length === 0 || search.isPlaceholderData || search.isError) return;
+    if (!active || pages.length === 0 || search.isPlaceholderData || search.isError) return;
     if (selectedId === null && jobs.length) {
-      useAppUiStore.setState({ selectedId: jobs[0]?.id ?? null });
+      // A compact inspector replaces the results. Don't open it for an automatic selection.
+      const width = layoutRef.current?.clientWidth ?? 0;
+      useAppUiStore.setState({
+        selectedId: jobs[0]?.id ?? null,
+        ...(width > 0 && width < 780 ? { detailOpen: false } : {}),
+      });
     }
-  }, [jobs, pages.length, search.isError, search.isPlaceholderData, selectedId]);
+  }, [active, jobs, pages.length, search.isError, search.isPlaceholderData, selectedId]);
 
   useEffect(() => {
     if (!active) return;
     function onKey(event: KeyboardEvent): void {
-      if (event.ctrlKey || event.altKey || event.metaKey || isEditableTarget(event.target)) return;
-      if (document.querySelector('[role="dialog"][aria-modal="true"], [role="menu"]')) return;
-      if (event.key === "/" && ready) {
+      if (
+        useAppUiStore.getState().emmyExpanded ||
+        (event.target instanceof Element && event.target.closest(".emmy-panel"))
+      )
+        return;
+      if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey || isEditableTarget(event.target))
+        return;
+      if (document.querySelector('[role="dialog"], [role="menu"]')) return;
+      if (shortcutKey(event) === "/" && ready) {
         event.preventDefault();
-        inputRef.current?.focus();
-      } else if (event.key.toLocaleLowerCase("en-US") === "s" && selectedId) {
+        if (layoutRef.current && layoutRef.current.clientWidth < 780) setDetailOpen(false);
+        requestAnimationFrame(() => inputRef.current?.focus());
+      } else if (shortcutKey(event) === "s" && selectedId) {
         event.preventDefault();
         track.mutate({ jobId: selectedId }, { onSuccess: () => toast(t("trackedToast"), { tone: "good" }) });
       }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [active, ready, selectedId, track]);
+  }, [active, ready, selectedId, setDetailOpen, track]);
 
   function submit(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
-    if (!ready || search.isFetching) return;
-    setActiveSavedSearch(null);
+    if (!ready) return;
     commit(draft, true);
   }
 
@@ -144,21 +170,76 @@ export function SearchScreen({ active, catalog, recoverCatalog, isRecovering }: 
     commit(next, false);
   }
 
-  const hasFilters = getActiveFilterChips(draft).length > 0 || draft.text !== "";
-  const detailVisible = detailOpen && (selectedId !== null || jobs.length > 0);
+  const hasFilters = getActiveFilterChips(draft).length > 0 || draft.text.trim() !== "";
+  const selectedIndex = jobs.findIndex((j) => j.id === selectedId);
+  const detailVisible = detailOpen && selectedId !== null;
+  const needsSync = ready && !hasFilters && data !== undefined && jobs.length === 0
+    && catalog.status?.totalJobs === 0 && !catalog.status.sourceFrozenAt && !syncStatus?.lastSuccessAt;
+  const frozen = formatDate(catalog.status?.sourceFrozenAt);
+
+  function closeInspector() {
+    setDetailOpen(false);
+    requestAnimationFrame(() => {
+      const row = layoutRef.current?.querySelector<HTMLButtonElement>('.job-row[aria-current="true"]');
+      (row ?? inputRef.current)?.focus();
+    });
+  }
 
   return (
     <section aria-label={t("navSearch")} className="screen" hidden={!active}>
-      <div className="jobs-layout">
+      <div className="jobs-layout" data-inspecting={detailVisible} ref={layoutRef}>
         <div className="jobs-main">
+          <header className="screen-header jobs-header">
+            <h1 className="screen-title">{t("jobs")}</h1>
+            <div role="status" aria-live="polite" className="result-count tabular">
+              {working || (ready && search.isPending) ? (
+                <span className="spinner" aria-label={t("catalogPreparingSearch")} />
+              ) : ready && data ? (
+                <span title={t("searchResults")}>
+                  {formatNumber(total)}
+                  <span className="sr-only">
+                    {" "}
+                    {plural(total, { one: t("vacancyOne"), few: t("vacancyFew"), many: t("vacancyMany") })}
+                  </span>
+                </span>
+              ) : null}
+            </div>
+            <div className="screen-actions">
+              <Button
+                aria-label={activeSavedSearch ? t("savedSearchActive") : t("saveSearch")}
+                disabled={!ready || !hasFilters}
+                onClick={() => setSaveOpen(true)}
+                variant="ghost"
+                title={t("saveSearchHint")}
+              >
+                {activeSavedSearch ? <BookmarkCheck aria-hidden /> : <BellPlus aria-hidden />}
+                <span>{activeSavedSearch ? t("savedSearchActive") : t("saveSearch")}</span>
+              </Button>
+
+              <span className="action-divider" />
+              <Button
+                aria-label={t(detailVisible ? "listOnly" : "splitView")}
+                title={t(detailVisible ? "listOnly" : "splitView")}
+                aria-pressed={detailVisible}
+                disabled={!selectedId}
+                onClick={() => setDetailOpen(!detailVisible)}
+                variant="ghost"
+                icon
+              >
+                <PanelRight aria-hidden />
+              </Button>
+            </div>
+          </header>
           <form className="searchbar" onSubmit={submit} role="search">
-            <label className="input-group">
+            <div className="input-group">
               <Search aria-hidden="true" />
-              <span className="sr-only">{t("searchPlaceholder")}</span>
+              <label className="sr-only" htmlFor="catalog-search-input">{t("searchPlaceholder")}</label>
               <input
                 aria-describedby="search-syntax-hint"
+                aria-keyshortcuts="/"
                 disabled={!ready}
                 id="catalog-search-input"
+                maxLength={MAX_QUERY_LENGTH}
                 onChange={(event) => {
                   setDraft({ ...draft, text: event.target.value });
                   setActiveSavedSearch(null);
@@ -173,8 +254,11 @@ export function SearchScreen({ active, catalog, recoverCatalog, isRecovering }: 
               {draft.text ? (
                 <button
                   aria-label={t("clearSearch")}
-                  className="text-[var(--text-tertiary)] hover:text-[var(--text)]"
-                  onClick={() => changeFilters({ ...draft, text: "" })}
+                  className="search-clear"
+                  onClick={() => {
+                    changeFilters({ ...draft, text: "" });
+                    inputRef.current?.focus();
+                  }}
                   type="button"
                 >
                   <X aria-hidden="true" />
@@ -182,18 +266,52 @@ export function SearchScreen({ active, catalog, recoverCatalog, isRecovering }: 
               ) : (
                 <Kbd>/</Kbd>
               )}
-            </label>
-            <Button disabled={!ready || search.isFetching} type="submit" variant="primary">
+            </div>
+            <Button
+              disabled={!ready || (search.isFetching && draft.text.trim() === committedQuery.text)}
+              type="submit"
+              variant="primary"
+            >
               {t("search")}
+              {search.isFetching && !search.isFetchingNextPage ? (
+                <span className="spinner" />
+              ) : (
+                <CornerDownLeft aria-hidden />
+              )}
             </Button>
             <p className="sr-only" id="search-syntax-hint">
               {t("searchSyntaxHint")}
             </p>
           </form>
-          <FilterBar disabled={!ready} draft={draft} onChange={changeFilters} />
+          <FilterBar disabled={!ready} draft={draft} onChange={changeFilters}>
+            <label className="sort-by" title={`${t("sort")}: ${searchSortLabels[draft.sort]}`}>
+              <ArrowDownWideNarrow size={17} aria-hidden />
+              <select
+                aria-label={t("sort")}
+                className="select"
+                disabled={!ready || search.isFetching}
+                onChange={(event) => changeFilters({ ...draft, sort: event.target.value as SearchSort })}
+                value={draft.sort}
+              >
+                {SORTS.map((sort) => (
+                  <option key={sort} value={sort}>
+                    {searchSortLabels[sort]}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </FilterBar>
+          {ready && frozen && !syncStatus?.lastSuccessAt && jobs.length > 0 && (
+            <div className="snapshot-banner">
+              <span>{jobText("archive")} · {frozen} · {jobText("archiveHint")}</span>
+              <button className="link-button" type="button" onClick={() => openSettings("sources")}>
+                {t("syncOpenSources")}
+              </button>
+            </div>
+          )}
           {catalog.status && working ? (
             <div className="grid gap-1.5 border-b border-[var(--line)] px-5 py-2.5" role="status" aria-live="polite">
-              <div className="flex justify-between text-[12px] text-[var(--text-secondary)]">
+              <div className="flex justify-between text-[13px] text-[var(--text-secondary)]">
                 <span>{catalogStageLabel(catalog.status)}</span>
                 <span className="tabular">{catalog.status.progress}%</span>
               </div>
@@ -218,18 +336,8 @@ export function SearchScreen({ active, catalog, recoverCatalog, isRecovering }: 
               </span>
             </div>
           ) : null}
-          <div className="results-meta">
-            <p aria-atomic="true" aria-live="polite" className="m-0 tabular" role="status">
-              {working || (search.isPending && jobs.length === 0)
-                ? t("catalogPreparingSearch")
-                : `${formatNumber(total)} ${t("resultsFound")}`}
-            </p>
-            {sync.data?.lastSuccessAt ? (
-              <span className="faint" title={t("lastSyncHint")}>
-                {tf("libraryUpdated", { when: formatRelative(sync.data.lastSuccessAt) ?? "" })}
-              </span>
-            ) : null}
-            {suggestion ? (
+          {suggestion ? (
+            <div className="results-meta">
               <span>
                 {t("typoSuggestion")}:{" "}
                 <button
@@ -240,45 +348,28 @@ export function SearchScreen({ active, catalog, recoverCatalog, isRecovering }: 
                   {suggestion}
                 </button>
               </span>
-            ) : null}
-            <span className="spacer" />
-            <label className="flex items-center gap-1.5">
-              <span className="faint">{t("sort")}</span>
-              <select
-                aria-label={t("sort")}
-                className="select h-6 w-auto py-0 text-[12px]"
-                disabled={!ready || search.isFetching}
-                onChange={(event) => changeFilters({ ...draft, sort: event.target.value as SearchSort })}
-                value={draft.sort}
-              >
-                {SORTS.map((sort) => (
-                  <option key={sort} value={sort}>
-                    {searchSortLabels[sort]}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <Button
-              disabled={!ready || !hasFilters}
-              onClick={() => setSaveOpen(true)}
-              size="sm"
-              title={t("saveSearchHint")}
-            >
-              <BellPlus aria-hidden="true" />
-              {activeSavedSearch ? t("savedSearchActive") : t("saveSearch")}
-            </Button>
-          </div>
+            </div>
+          ) : null}
           {searchError ? (
             <p className="callout callout-bad mx-5 my-3" role="alert">
               {searchError}
             </p>
           ) : null}
-          <div className="relative flex min-h-0 flex-1 flex-col">
+          <div className="jobs-results">
             <Feed
               active={active}
               canLoadNextPage={ready && nextCursor !== null && !search.isFetching && !search.isFetchingNextPage}
+              emptyTitle={needsSync ? syncStatus?.running ? t("syncing") : jobText("firstSync") : undefined}
+              emptyHint={needsSync ? syncStatus?.running ? jobText("waiting") : jobText("firstSyncHint") : undefined}
               emptyActions={
-                hasFilters ? (
+                needsSync ? (
+                  <>
+                    <Button disabled={sync.isPending || syncStatus?.running} onClick={() => sync.mutate()} variant="primary">
+                      {t("syncNow")}
+                    </Button>
+                    <Button onClick={() => openSettings("sources")}>{t("syncOpenSources")}</Button>
+                  </>
+                ) : hasFilters ? (
                   <Button onClick={() => changeFilters(createSearchDraft({ sort: draft.sort }))} size="sm">
                     {t("clearAllFilters")}
                   </Button>
@@ -293,41 +384,33 @@ export function SearchScreen({ active, catalog, recoverCatalog, isRecovering }: 
               nextCursor={nextCursor}
               onLoadMore={loadMore}
             />
-            {compareIds.length > 0 ? (
-              <div className="compare-tray" role="region" aria-label={t("comparison")}>
-                <Columns3 aria-hidden="true" className="size-4 text-[var(--text-tertiary)]" />
-                <span className="tabular">{tf("compareSelected", { count: compareIds.length })}</span>
-                <span className="faint">{t("compareTrayHint")}</span>
-                <span className="ml-auto flex gap-1.5">
-                  <Button onClick={clearCompare} size="sm" variant="ghost">
-                    {t("clear")}
-                  </Button>
-                  <Button
-                    disabled={compareIds.length < 2}
-                    onClick={() => setCompareOpen(true)}
-                    size="sm"
-                    variant="primary"
-                  >
-                    {t("compareOpen")}
-                  </Button>
-                </span>
-              </div>
-            ) : null}
+            <CompareTray />
           </div>
         </div>
-        {detailVisible ? (
-          <JobDetail
-            active={active}
-            jobId={selectedId}
-            key={selectedId ?? "none"}
-            onClose={() => setDetailOpen(false)}
-          />
-        ) : null}
+        <JobDetail
+          active={active}
+          open={detailVisible}
+          updating={detailOpen && selectedId === null && jobs.length > 0 && !search.isError}
+          jobId={selectedId}
+          position={selectedIndex >= 0 ? { index: selectedIndex, total } : undefined}
+          onPrevious={selectedIndex > 0 ? () => selectJob(jobs[selectedIndex - 1]!.id) : undefined}
+          onNext={
+            selectedIndex >= 0 && selectedIndex < jobs.length - 1
+              ? () => selectJob(jobs[selectedIndex + 1]!.id)
+              : undefined
+          }
+          onClose={closeInspector}
+        />
       </div>
       <SaveSearchDialog
         draft={draft}
         onClose={() => setSaveOpen(false)}
-        onSaved={(id) => setActiveSavedSearch(id)}
+        onSaved={(id) => {
+          setActiveSavedSearch(id);
+          commit(draft, false);
+        }}
+        savedId={activeSavedSearch}
+        key={String(saveOpen) + activeSavedSearch}
         open={saveOpen}
       />
     </section>

@@ -513,6 +513,7 @@ pub(crate) struct ApplicationStats {
     pub(crate) interview_rate: Option<f64>,
     pub(crate) offer_rate: Option<f64>,
     pub(crate) median_days_to_response: Option<f64>,
+    pub(crate) response_time_sample: u32,
     pub(crate) interviews_upcoming: u32,
     pub(crate) weekly: Vec<WeeklyCount>,
     pub(crate) by_source: Vec<SourceEffectiveness>,
@@ -562,6 +563,21 @@ fn job_id_value(job_id: Option<&str>) -> Result<Option<i64>, IpcError> {
         .transpose()
 }
 
+/// Data and the corresponding history entry must be durable together. Scheduling
+/// a meeting can advance the stage inside the same transaction.
+fn write_with_history<T>(
+    connection: &Connection,
+    write: impl FnOnce() -> Result<T, IpcError>,
+) -> Result<T, IpcError> {
+    if !connection.is_autocommit() {
+        return write();
+    }
+    let transaction = connection.unchecked_transaction().map_err(db)?;
+    let result = write()?;
+    transaction.commit().map_err(db)?;
+    Ok(result)
+}
+
 fn log_event(
     connection: &Connection,
     application_id: &str,
@@ -585,14 +601,31 @@ fn log_event(
             ],
         )
         .map_err(db)?;
+    connection
+        .execute(
+            "UPDATE applications SET updated_at = ?1 WHERE id = ?2",
+            params![now_rfc3339(), application_id],
+        )
+        .map_err(db)?;
     Ok(())
+}
+
+fn log_edit(connection: &Connection, application_id: &str, detail: &str) -> Result<(), IpcError> {
+    log_event(
+        connection,
+        application_id,
+        "edited",
+        None,
+        None,
+        Some(detail),
+    )
 }
 
 const APPLICATION_COLUMNS: &str = "a.id, a.job_id, a.title, a.company, a.location, a.source, a.source_url, a.salary_text,
   a.stage, a.position, a.archived, a.created_at, a.updated_at, a.applied_at, a.closed_reason,
   (SELECT count(*) FROM application_notes n WHERE n.application_id = a.id),
   (SELECT min(due_at) FROM reminders r WHERE r.application_id = a.id AND r.done_at IS NULL),
-  (SELECT min(starts_at) FROM interviews i WHERE i.application_id = a.id AND i.starts_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))";
+  (SELECT min(starts_at) FROM interviews i WHERE i.application_id = a.id AND i.outcome = 'pending' AND i.starts_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))";
 
 fn map_application(row: &Row<'_>) -> rusqlite::Result<Application> {
     let stage: String = row.get(8)?;
@@ -683,6 +716,17 @@ pub(crate) fn create_application(
     snapshot: &JobSnapshot,
     stage: Stage,
 ) -> Result<Application, IpcError> {
+    write_with_history(connection, || {
+        create_application_inner(connection, job_id, snapshot, stage)
+    })
+}
+
+fn create_application_inner(
+    connection: &Connection,
+    job_id: Option<i64>,
+    snapshot: &JobSnapshot,
+    stage: Stage,
+) -> Result<Application, IpcError> {
     if let Some(id) = job_id {
         if let Some(existing) = application_for_job(connection, id)? {
             return Ok(existing);
@@ -742,13 +786,19 @@ pub(crate) fn update_application(
     connection: &Connection,
     input: &UpdateApplicationInput,
 ) -> Result<Application, IpcError> {
+    write_with_history(connection, || update_application_inner(connection, input))
+}
+
+fn update_application_inner(
+    connection: &Connection,
+    input: &UpdateApplicationInput,
+) -> Result<Application, IpcError> {
     let current = get_application(connection, &input.id)?;
     let now = now_rfc3339();
     if let Some(stage) = input.stage.filter(|stage| *stage != current.stage) {
-        let applied_at = if current.applied_at.is_none()
-            && stage.rank() >= Stage::Applied.rank()
-            && stage != Stage::Rejected
-        {
+        // A manual jump to a later milestone is still a submission, just as
+        // when creating a card directly in that column.
+        let applied_at = if current.applied_at.is_none() && stage != Stage::Saved {
             Some(now.clone())
         } else {
             current.applied_at.clone()
@@ -826,30 +876,26 @@ pub(crate) fn update_application(
                 params![clean_optional(Some(reason), 120)?, input.id],
             )
             .map_err(db)?;
+        edited.push("reason");
     }
-    if let Some(archived) = input.archived {
+    if let Some(archived) = input
+        .archived
+        .filter(|archived| *archived != current.archived)
+    {
         connection
             .execute(
                 "UPDATE applications SET archived = ?1 WHERE id = ?2",
                 params![i64::from(archived), input.id],
             )
             .map_err(db)?;
-    }
-    if !edited.is_empty() {
-        connection
-            .execute(
-                "UPDATE applications SET updated_at = ?1 WHERE id = ?2",
-                params![now, input.id],
-            )
-            .map_err(db)?;
-        log_event(
+        log_edit(
             connection,
             &input.id,
-            "edited",
-            None,
-            None,
-            Some(&edited.join(",")),
+            if archived { "archived" } else { "restored" },
         )?;
+    }
+    if !edited.is_empty() {
+        log_edit(connection, &input.id, &edited.join(","))?;
     }
     get_application(connection, &input.id)
 }
@@ -872,7 +918,7 @@ pub(crate) fn application_detail(
     let application = get_application(connection, id)?;
     let notes = {
         let mut statement = connection
-            .prepare("SELECT id, body, created_at, updated_at FROM application_notes WHERE application_id = ?1 ORDER BY created_at DESC")
+            .prepare("SELECT id, body, created_at, updated_at FROM application_notes WHERE application_id = ?1 ORDER BY created_at DESC, rowid DESC")
             .map_err(db)?;
         let rows = statement
             .query_map([id], |row| {
@@ -890,7 +936,7 @@ pub(crate) fn application_detail(
     };
     let events = {
         let mut statement = connection
-            .prepare("SELECT id, kind, from_stage, to_stage, body, at FROM application_events WHERE application_id = ?1 ORDER BY at DESC, id")
+            .prepare("SELECT id, kind, from_stage, to_stage, body, at FROM application_events WHERE application_id = ?1 ORDER BY at DESC, rowid DESC")
             .map_err(db)?;
         let rows = statement
             .query_map([id], |row| {
@@ -928,6 +974,16 @@ pub(crate) fn add_note(
     application_id: &str,
     body: &str,
 ) -> Result<Note, IpcError> {
+    write_with_history(connection, || {
+        add_note_inner(connection, application_id, body)
+    })
+}
+
+fn add_note_inner(
+    connection: &Connection,
+    application_id: &str,
+    body: &str,
+) -> Result<Note, IpcError> {
     get_application(connection, application_id)?;
     let body = body.trim();
     if body.is_empty() || body.chars().count() > MAX_NOTE {
@@ -941,21 +997,8 @@ pub(crate) fn add_note(
             params![id, application_id, body, now],
         )
         .map_err(db)?;
-    connection
-        .execute(
-            "UPDATE applications SET updated_at = ?1 WHERE id = ?2",
-            params![now, application_id],
-        )
-        .map_err(db)?;
-    let preview = body.chars().take(140).collect::<String>();
-    log_event(
-        connection,
-        application_id,
-        "note",
-        None,
-        None,
-        Some(&preview),
-    )?;
+    // History records the action, never a second copy of potentially private text.
+    log_event(connection, application_id, "note", None, None, None)?;
     Ok(Note {
         id,
         body: body.to_owned(),
@@ -965,29 +1008,59 @@ pub(crate) fn add_note(
 }
 
 pub(crate) fn update_note(connection: &Connection, id: &str, body: &str) -> Result<(), IpcError> {
+    write_with_history(connection, || update_note_inner(connection, id, body))
+}
+
+fn update_note_inner(connection: &Connection, id: &str, body: &str) -> Result<(), IpcError> {
     require_id(id)?;
     let body = body.trim();
     if body.is_empty() || body.chars().count() > MAX_NOTE {
         return Err(IpcError::InvalidQuery);
     }
-    let changed = connection
-        .execute(
-            "UPDATE application_notes SET body = ?1, updated_at = ?2 WHERE id = ?3",
-            params![body, now_rfc3339(), id],
-        )
-        .map_err(db)?;
-    (changed == 1).then_some(()).ok_or(IpcError::NotFound)
+    let application_id = connection.query_row(
+        "UPDATE application_notes SET body = ?1, updated_at = ?2 WHERE id = ?3 RETURNING application_id",
+        params![body, now_rfc3339(), id], |row| row.get::<_,String>(0)
+    ).optional().map_err(db)?.ok_or(IpcError::NotFound)?;
+    log_edit(connection, &application_id, "note_updated")
 }
 
 pub(crate) fn delete_note(connection: &Connection, id: &str) -> Result<(), IpcError> {
+    delete_activity(
+        connection,
+        id,
+        "DELETE FROM application_notes WHERE id = ?1 RETURNING application_id",
+        "note_deleted",
+    )
+}
+
+fn delete_activity(
+    connection: &Connection,
+    id: &str,
+    sql: &str,
+    detail: &str,
+) -> Result<(), IpcError> {
     require_id(id)?;
-    connection
-        .execute("DELETE FROM application_notes WHERE id = ?1", [id])
-        .map_err(db)?;
-    Ok(())
+    write_with_history(connection, || {
+        let owner = connection
+            .query_row(sql, [id], |row| row.get::<_, Option<String>>(0))
+            .optional()
+            .map_err(db)?
+            .ok_or(IpcError::NotFound)?;
+        if let Some(owner) = owner {
+            log_edit(connection, &owner, detail)?;
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn add_reminder(
+    connection: &Connection,
+    input: &ReminderInput,
+) -> Result<Reminder, IpcError> {
+    write_with_history(connection, || add_reminder_inner(connection, input))
+}
+
+fn add_reminder_inner(
     connection: &Connection,
     input: &ReminderInput,
 ) -> Result<Reminder, IpcError> {
@@ -1004,14 +1077,7 @@ pub(crate) fn add_reminder(
         )
         .map_err(db)?;
     if let Some(application_id) = input.application_id.as_deref() {
-        log_event(
-            connection,
-            application_id,
-            "reminder",
-            None,
-            None,
-            Some(&title),
-        )?;
+        log_event(connection, application_id, "reminder", None, None, None)?;
     }
     list_reminders(connection, None, true)?
         .into_iter()
@@ -1024,22 +1090,46 @@ pub(crate) fn set_reminder_done(
     id: &str,
     done: bool,
 ) -> Result<(), IpcError> {
+    write_with_history(connection, || set_reminder_done_inner(connection, id, done))
+}
+
+fn set_reminder_done_inner(connection: &Connection, id: &str, done: bool) -> Result<(), IpcError> {
     require_id(id)?;
-    let changed = connection
-        .execute(
-            "UPDATE reminders SET done_at = CASE WHEN ?1 THEN ?2 ELSE NULL END WHERE id = ?3",
+    let owner = connection
+        .query_row(
+            "UPDATE reminders SET done_at = CASE WHEN ?1 THEN ?2 ELSE NULL END
+         WHERE id = ?3 AND (done_at IS NOT NULL) != ?1 RETURNING application_id",
             params![done, now_rfc3339(), id],
+            |row| row.get::<_, Option<String>>(0),
         )
+        .optional()
         .map_err(db)?;
-    (changed == 1).then_some(()).ok_or(IpcError::NotFound)
+    match owner {
+        Some(Some(owner)) => log_edit(
+            connection,
+            &owner,
+            if done {
+                "reminder_done"
+            } else {
+                "reminder_reopened"
+            },
+        ),
+        Some(None) => Ok(()),
+        None => connection
+            .query_row("SELECT 1 FROM reminders WHERE id = ?1", [id], |_| Ok(()))
+            .optional()
+            .map_err(db)?
+            .ok_or(IpcError::NotFound),
+    }
 }
 
 pub(crate) fn delete_reminder(connection: &Connection, id: &str) -> Result<(), IpcError> {
-    require_id(id)?;
-    connection
-        .execute("DELETE FROM reminders WHERE id = ?1", [id])
-        .map_err(db)?;
-    Ok(())
+    delete_activity(
+        connection,
+        id,
+        "DELETE FROM reminders WHERE id = ?1 RETURNING application_id",
+        "reminder_deleted",
+    )
 }
 
 pub(crate) fn list_reminders(
@@ -1100,6 +1190,13 @@ pub(crate) fn save_interview(
     connection: &Connection,
     input: &InterviewInput,
 ) -> Result<Interview, IpcError> {
+    write_with_history(connection, || save_interview_inner(connection, input))
+}
+
+fn save_interview_inner(
+    connection: &Connection,
+    input: &InterviewInput,
+) -> Result<Interview, IpcError> {
     let application = get_application(connection, &input.application_id)?;
     let starts_at = timestamp(&input.starts_at)?;
     if !(5..=600).contains(&input.duration_minutes) {
@@ -1122,6 +1219,7 @@ pub(crate) fn save_interview(
             if changed != 1 {
                 return Err(IpcError::NotFound);
             }
+            log_edit(connection, &input.application_id, "interview_updated")?;
             id.to_owned()
         }
         None => {
@@ -1162,11 +1260,12 @@ pub(crate) fn save_interview(
 }
 
 pub(crate) fn delete_interview(connection: &Connection, id: &str) -> Result<(), IpcError> {
-    require_id(id)?;
-    connection
-        .execute("DELETE FROM interviews WHERE id = ?1", [id])
-        .map_err(db)?;
-    Ok(())
+    delete_activity(
+        connection,
+        id,
+        "DELETE FROM interviews WHERE id = ?1 RETURNING application_id",
+        "interview_deleted",
+    )
 }
 
 pub(crate) fn list_interviews(
@@ -1209,6 +1308,8 @@ pub(crate) fn list_interviews(
 
 fn ics_escape(value: &str) -> String {
     value
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
         .replace('\\', "\\\\")
         .replace(';', "\\;")
         .replace(',', "\\,")
@@ -1251,7 +1352,21 @@ pub(crate) fn interviews_ics(interviews: &[Interview]) -> String {
         lines.push("END:VEVENT".to_owned());
     }
     lines.push("END:VCALENDAR".to_owned());
-    lines.join("\r\n") + "\r\n"
+    // Fold by UTF-8 octet length, never splitting a code point (RFC 5545).
+    let mut output = String::new();
+    for line in lines {
+        let mut length = 0;
+        for ch in line.chars() {
+            if length + ch.len_utf8() > 75 {
+                output.push_str("\r\n ");
+                length = 1;
+            }
+            output.push(ch);
+            length += ch.len_utf8();
+        }
+        output.push_str("\r\n");
+    }
+    output
 }
 
 fn week_start(seconds: i64) -> i64 {
@@ -1272,7 +1387,7 @@ pub(crate) fn application_stats(
     }
     let events = {
         let mut statement = connection
-            .prepare("SELECT application_id, to_stage, at FROM application_events WHERE kind = 'stage' ORDER BY at")
+            .prepare("SELECT application_id, to_stage, at FROM application_events WHERE kind IN ('created', 'stage') ORDER BY at, rowid")
             .map_err(db)?;
         let rows = statement
             .query_map([], |row| {
@@ -1313,31 +1428,38 @@ pub(crate) fn application_stats(
             continue;
         };
         applied += 1;
-        let history = reached.get(&application.id).cloned().unwrap_or_default();
-        let had_interview = application.stage.rank() >= Stage::Interview.rank()
-            && application.stage != Stage::Rejected
-            || history
-                .iter()
-                .any(|(stage, _)| matches!(stage, Stage::Interview | Stage::Offer));
-        let got_offer = application.stage == Stage::Offer
-            || history.iter().any(|(stage, _)| *stage == Stage::Offer);
-        let is_rejected = application.stage == Stage::Rejected;
+        let history = reached
+            .get(&application.id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let reached_stage = |target| {
+            application.stage == target
+                || history
+                    .iter()
+                    .any(|(stage, at)| *stage == target && at.as_str() >= applied_at)
+        };
+        // Credit observed milestones, not ordinal guesses (a direct offer is
+        // not proof of an interview). Reopening a card cannot erase a reply.
+        let had_interview = reached_stage(Stage::Interview);
+        let got_offer = reached_stage(Stage::Offer);
+        let is_rejected = reached_stage(Stage::Rejected);
         let has_response = had_interview || got_offer || is_rejected;
         if has_response {
             responded += 1;
-            let first_response = history
-                .iter()
-                .filter(|(stage, at)| {
-                    matches!(stage, Stage::Interview | Stage::Offer | Stage::Rejected)
-                        && at.as_str() >= applied_at
-                })
-                .map(|(_, at)| at.clone())
-                .next();
-            if let (Some(start), Some(end)) = (
-                parse_iso8601(applied_at),
-                first_response.as_deref().and_then(parse_iso8601),
-            ) {
-                response_days.push((end - start) as f64 / DAY_SECONDS as f64);
+            // Creating a card directly at Interview/Offer/Rejected says nothing
+            // about elapsed time. Never invent a zero-day turnaround for it.
+            let first_submission = history.iter().find(|(stage, _)| *stage != Stage::Saved);
+            if matches!(first_submission, Some((Stage::Applied, _))) {
+                let first_response = history
+                    .iter()
+                    .find(|(stage, at)| {
+                        matches!(stage, Stage::Interview | Stage::Offer | Stage::Rejected)
+                            && at.as_str() >= applied_at
+                    })
+                    .and_then(|(_, at)| parse_iso8601(at));
+                if let (Some(start), Some(end)) = (parse_iso8601(applied_at), first_response) {
+                    response_days.push((end - start) as f64 / DAY_SECONDS as f64);
+                }
             }
         }
         reached_interview += u32::from(had_interview);
@@ -1372,7 +1494,7 @@ pub(crate) fn application_stats(
     let rate = |count: u32| (applied > 0).then(|| f64::from(count) / f64::from(applied));
     let upcoming: i64 = connection
         .query_row(
-            "SELECT count(*) FROM interviews WHERE starts_at >= ?1",
+            "SELECT count(*) FROM interviews WHERE starts_at >= ?1 AND outcome = 'pending'",
             [unix_to_rfc3339(now)],
             |row| row.get(0),
         )
@@ -1403,6 +1525,7 @@ pub(crate) fn application_stats(
         interview_rate: rate(reached_interview),
         offer_rate: rate(offers),
         median_days_to_response,
+        response_time_sample: u32::try_from(response_days.len()).unwrap_or(u32::MAX),
         interviews_upcoming: u32::try_from(upcoming).unwrap_or(0),
         weekly: weekly
             .into_iter()
@@ -1815,6 +1938,150 @@ mod tests {
         assert_eq!(stats.interviews_upcoming, 1);
         assert_eq!(stats.weekly.len(), 12);
         assert_eq!(stats.by_source[0].source, "Greenhouse");
+    }
+
+    #[test]
+    fn manual_milestones_and_reopened_rejections_count_once_without_inventing_durations() {
+        let db = connection();
+        let direct =
+            create_application(&db, None, &snapshot("Offer"), Stage::Offer).expect("offer");
+        let saved = create_application(&db, None, &snapshot("Saved"), Stage::Saved).expect("saved");
+        for (app, stage) in [
+            (&direct, Stage::Rejected),
+            (&saved, Stage::Rejected),
+            (&saved, Stage::Saved),
+        ] {
+            update_application(
+                &db,
+                &UpdateApplicationInput {
+                    id: app.id.clone(),
+                    stage: Some(stage),
+                    ..Default::default()
+                },
+            )
+            .expect("move");
+        }
+        let stats = application_stats(&db, crate::timeutil::now_unix()).expect("stats");
+        assert_eq!(stats.applied, 2);
+        assert_eq!(stats.responded, 2);
+        assert_eq!(stats.rejected, 2);
+        assert_eq!(stats.reached_interview, 0);
+        assert_eq!(stats.offers, 1);
+        assert_eq!(stats.offer_rate, Some(0.5));
+        assert_eq!(stats.response_time_sample, 0);
+        assert_eq!(stats.median_days_to_response, None);
+    }
+
+    #[test]
+    fn edits_are_atomic_and_history_is_chronological_without_note_copies() {
+        let db = connection();
+        let a = create_application(&db, None, &snapshot("Original"), Stage::Saved).expect("create");
+        assert!(update_application(
+            &db,
+            &UpdateApplicationInput {
+                id: a.id.clone(),
+                stage: Some(Stage::Applied),
+                title: Some("  ".into()),
+                ..Default::default()
+            }
+        )
+        .is_err());
+        assert_eq!(
+            get_application(&db, &a.id).expect("still saved").stage,
+            Stage::Saved
+        );
+        let n = add_note(&db, &a.id, "private note").expect("note");
+        update_note(&db, &n.id, "revised note").expect("edit");
+        delete_note(&db, &n.id).expect("delete note");
+        let r = add_reminder(
+            &db,
+            &ReminderInput {
+                application_id: Some(a.id.clone()),
+                title: "Call".into(),
+                due_at: "2027-01-01T10:00:00+04:00".into(),
+            },
+        )
+        .expect("reminder");
+        assert_eq!(r.due_at, "2027-01-01T06:00:00Z");
+        set_reminder_done(&db, &r.id, true).expect("done");
+        set_reminder_done(&db, &r.id, true).expect("idempotent");
+        set_reminder_done(&db, &r.id, false).expect("reopen");
+        delete_reminder(&db, &r.id).expect("delete");
+        update_application(
+            &db,
+            &UpdateApplicationInput {
+                id: a.id.clone(),
+                archived: Some(true),
+                ..Default::default()
+            },
+        )
+        .expect("archive");
+        let detail = application_detail(&db, &a.id).expect("detail");
+        assert_eq!(detail.application.note_count, 0);
+        assert!(detail.reminders.is_empty());
+        assert_eq!(
+            detail
+                .events
+                .iter()
+                .map(|event| event.body.as_deref().unwrap_or(&event.kind))
+                .collect::<Vec<_>>(),
+            vec![
+                "archived",
+                "reminder_deleted",
+                "reminder_reopened",
+                "reminder_done",
+                "reminder",
+                "note_deleted",
+                "note_updated",
+                "note",
+                "created"
+            ]
+        );
+    }
+
+    #[test]
+    fn calendar_export_folds_multibyte_lines_and_preserves_notes() {
+        let db = connection();
+        let card = create_application(&db, None, &snapshot("Engineer"), Stage::Saved).expect("app");
+        let input = InterviewInput {
+            id: None,
+            application_id: card.id.clone(),
+            kind: InterviewKind::Final,
+            starts_at: "2099-01-01T10:00:00+04:00".into(),
+            duration_minutes: 75,
+            location: Some("Office".into()),
+            notes: Some(format!("First\r\n{}\rThird line", "План".repeat(40))),
+            outcome: None,
+        };
+        let meeting = save_interview(&db, &input).expect("schedule");
+        let ics = interviews_ics(std::slice::from_ref(&meeting));
+        assert!(ics.contains("DTSTART:20990101T060000Z"));
+        assert!(ics.contains("DTEND:20990101T071500Z"));
+        assert!(ics
+            .split("\r\n")
+            .all(|line| line.len() <= 75 && !line.contains(['\r', '\n'])));
+        assert!(ics
+            .replace("\r\n ", "")
+            .contains(&format!("First\\n{}\\nThird line", "План".repeat(40))));
+        save_interview(
+            &db,
+            &InterviewInput {
+                id: Some(meeting.id.clone()),
+                outcome: Some(InterviewOutcome::Passed),
+                ..input
+            },
+        )
+        .expect("outcome");
+        assert_eq!(
+            application_stats(&db, crate::timeutil::now_unix())
+                .expect("stats")
+                .interviews_upcoming,
+            0
+        );
+        delete_interview(&db, &meeting.id).expect("delete interview");
+        let detail = application_detail(&db, &card.id).expect("history");
+        assert_eq!(detail.events[0].body.as_deref(), Some("interview_deleted"));
+        assert_eq!(detail.events[1].body.as_deref(), Some("interview_updated"));
     }
 
     #[test]

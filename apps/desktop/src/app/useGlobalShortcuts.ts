@@ -2,7 +2,7 @@ import { useEffect } from "react";
 
 import { useAppUiStore } from "@/app/store/appUiStore";
 import type { AppScreen } from "@/app/store/appUiStore";
-import { isEditableTarget } from "@/lib/keyboard";
+import { isEditableTarget, shortcutKey } from "@/lib/keyboard";
 
 const screenByDigit: Readonly<Record<string, AppScreen>> = {
   "1": "search",
@@ -19,13 +19,20 @@ export function useGlobalShortcuts(): void {
   useEffect(() => {
     function onKey(event: KeyboardEvent): void {
       const store = useAppUiStore.getState();
-      const key = event.key.toLocaleLowerCase("en-US");
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        (document.querySelector('[aria-modal="true"]') && !store.commandPaletteOpen)
+      )
+        return;
+      const key = shortcutKey(event);
       if (event.ctrlKey && !event.altKey && !event.metaKey) {
         if (key === "k") {
           event.preventDefault();
           store.setCommandPaletteOpen(!store.commandPaletteOpen);
           return;
         }
+        if (store.commandPaletteOpen) return;
         if (key === "e") {
           event.preventDefault();
           store.toggleEmmy();
@@ -44,7 +51,7 @@ export function useGlobalShortcuts(): void {
         return;
       }
       if (event.altKey || event.metaKey || isEditableTarget(event.target)) return;
-      if (event.key === "?" && !store.commandPaletteOpen) {
+      if (key === "?" && !store.commandPaletteOpen) {
         event.preventDefault();
         store.setShortcutsOpen(true);
       }

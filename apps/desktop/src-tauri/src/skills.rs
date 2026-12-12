@@ -345,9 +345,14 @@ impl Taxonomy {
                     continue;
                 }
                 let index = self.strict_targets[found.pattern().as_usize()];
+                // The first pass is ordered. Avoid rescanning the whole résumé
+                // for every short alias in dense technology lists.
+                let nearby = context_positions.partition_point(|&position| {
+                    position < start.saturating_sub(STRICT_CONTEXT_BYTES)
+                });
                 let has_context = context_positions
-                    .iter()
-                    .any(|position| position.abs_diff(start) <= STRICT_CONTEXT_BYTES)
+                    .get(nearby)
+                    .is_some_and(|position| position.abs_diff(start) <= STRICT_CONTEXT_BYTES)
                     || hits.contains_key(&index);
                 if has_context {
                     record(&mut hits, index, start);
@@ -465,14 +470,17 @@ fn strict_boundary(text: &str, start: usize, end: usize, pattern_len: usize) -> 
         if !(before_ok && after_ok) {
             return false;
         }
-        let window_start = start.saturating_sub(3);
-        let window_end = (end + 3).min(text.len());
-        let window = text.get(window_start..window_end).unwrap_or_default();
-        if !(window.contains(',')
-            || window.contains('/')
-            || window.contains('(')
-            || window.contains(" and ")
-            || window.contains(" or "))
+        // Byte windows can split a Cyrillic character and lose both delimiters.
+        let before = text[..start].trim_end();
+        let after = text[end..].trim_start();
+        if !(before.ends_with([',', '/', '(', ';'])
+            || after.starts_with([',', '/', ';'])
+            || [" and", " or", " и", " или"]
+                .iter()
+                .any(|word| before.ends_with(word))
+            || ["and ", "or ", "и ", "или "]
+                .iter()
+                .any(|word| after.starts_with(word)))
         {
             return false;
         }
@@ -541,6 +549,9 @@ mod tests {
         assert!(names("Backend services in Go and PostgreSQL").contains(&"Go".to_owned()));
         assert!(names("Frontend: React, TypeScript and Next.js").contains(&"React".to_owned()));
         assert!(names("Languages: Python, R, SQL").contains(&"R".to_owned()));
+        assert!(names("Навыки: Python, R, языки").contains(&"R".to_owned()));
+        assert!(names("Статистика: Python и R").contains(&"R".to_owned()));
+        assert!(names("Skills: Python and R").contains(&"R".to_owned()));
         assert!(!names("Our R&D team uses Python").contains(&"R".to_owned()));
         assert!(
             !names("Report to C-level executives about Python adoption").contains(&"C".to_owned())

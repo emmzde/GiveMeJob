@@ -43,6 +43,27 @@ describe("match IPC", () => {
     });
   });
 
+  it("reads unscored IPC and legacy zeros without losing a real zero", async () => {
+    const components = { skills: null, role: null, seniority: null, location: null, salary: null };
+    const unknown = {
+      ...breakdown, score: null, components, strengths: [], confidence: "low",
+      constraints: [{ kind: "closed", severity: "blocker", values: [] }],
+      skills: { matched: [], missing: [], matchedSoft: [], missingSoft: [] },
+    };
+    const adapter = adapterWithResponse(unknown);
+    const api = createMatchApi(adapter);
+    await expect(api.getMatchBreakdown(jobId)).resolves.toEqual(unknown);
+    const old = { ...unknown, score: 0 };
+    const zero = { ...old, components: { ...components, role: 0 } };
+    const nextId = jobIdSchema.parse("43");
+    vi.mocked(adapter.invoke).mockResolvedValue([
+      { jobId, breakdown: old }, { jobId: nextId, breakdown: zero },
+    ]);
+    await expect(api.getMatchBreakdowns([jobId, nextId])).resolves.toEqual([
+      { jobId, breakdown: unknown }, { jobId: nextId, breakdown: zero },
+    ]);
+  });
+
   it("rejects duplicate batch IDs and unknown response fields", async () => {
     const adapter = adapterWithResponse([{ jobId, breakdown }]);
     const api = createMatchApi(adapter);

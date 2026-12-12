@@ -9,7 +9,12 @@ import { t } from "@/lib/i18n";
 import { STAGES, workspaceApi } from "@/lib/workspace";
 import type { Stage } from "@/lib/workspace";
 
-export function NewApplicationDialog({ open, onClose, initialStage = "saved" }: { open: boolean; onClose(): void; initialStage?: Stage }) {
+export function NewApplicationDialog({ open, onClose, onCreated, initialStage = "saved" }: {
+  open: boolean;
+  onClose(): void;
+  onCreated(): void;
+  initialStage?: Stage;
+}) {
   const queryClient = useQueryClient();
   const [title, setTitle] = useState("");
   const [company, setCompany] = useState("");
@@ -33,6 +38,7 @@ export function NewApplicationDialog({ open, onClose, initialStage = "saved" }: 
       setCompany("");
       setLocation("");
       setUrl("");
+      onCreated();
       onClose();
     },
     onError: () => toast(t("applicationCreateFailed"), { tone: "bad" }),
@@ -61,7 +67,7 @@ export function NewApplicationDialog({ open, onClose, initialStage = "saved" }: 
         id="new-application"
         onSubmit={(event) => {
           event.preventDefault();
-          if (valid) create.mutate();
+          if (valid && !create.isPending) create.mutate();
         }}
       >
         <label className="field">

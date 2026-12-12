@@ -77,7 +77,7 @@ pub(super) fn build_query_parts(
         match request.freshness {
             Freshness::Open => predicates.push("meta.status IN ('active', 'stale')".to_owned()),
             Freshness::Active => predicates.push("meta.status = 'active'".to_owned()),
-            Freshness::All => {}
+            Freshness::All => predicates.push("job.snapshot_version <> 'withdrawn'".to_owned()),
         }
         if let Some(after) = request.first_seen_after.as_ref() {
             predicates.push("meta.first_seen_at > ?".to_owned());
@@ -92,7 +92,7 @@ pub(super) fn build_query_parts(
         parameters.push(Value::Text(cutoff));
     }
     push_text_in_filter(
-        "job.company",
+        "job.company COLLATE NOCASE",
         &request.companies,
         &mut predicates,
         &mut parameters,

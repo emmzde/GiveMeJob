@@ -11,6 +11,7 @@ mod documents;
 mod emmy;
 mod geo;
 mod insights;
+mod installation;
 mod ipc;
 mod library;
 mod match_score;
@@ -39,7 +40,7 @@ use emmy::{
 };
 use ipc::IpcError;
 use match_score::{compute_match, JobMatch, MatchBatchRequest, MatchBreakdown};
-use original::open_original_with;
+use original::{open_application_with, open_original_with};
 use search::dto::{
     AutocompleteRequest, FilterOptions, JobDetail, JobId, JobSummary, LocationSuggestion,
     SearchFacets, SearchPage, SearchQuery, SkillSuggestion,
@@ -131,6 +132,17 @@ async fn open_original(job_id: Value, state: State<'_, CatalogManager>) -> Resul
     let id = parse_job_id(job_id)?;
     run_catalog_query(state.inner().clone(), move |connection, _| {
         open_original_with(connection, &id, |url| {
+            tauri_plugin_opener::open_url(url, None::<&str>)
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn open_application(job_id: Value, state: State<'_, CatalogManager>) -> Result<(), IpcError> {
+    let id = parse_job_id(job_id)?;
+    run_catalog_query(state.inner().clone(), move |connection, _| {
+        open_application_with(connection, &id, |url| {
             tauri_plugin_opener::open_url(url, None::<&str>)
         })
     })
@@ -445,6 +457,14 @@ async fn emmy_confirm_shortlist(
     .await
 }
 
+/// Check the installed, data-free binary without touching a user's profile.
+pub fn check_installation() -> std::process::ExitCode {
+    match installation::run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(code) => std::process::ExitCode::from(code),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -475,6 +495,7 @@ pub fn run() {
             search_jobs,
             get_job,
             open_original,
+            open_application,
             open_support_link,
             get_search_facets,
             get_filter_options,

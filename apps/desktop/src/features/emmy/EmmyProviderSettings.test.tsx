@@ -46,6 +46,27 @@ describe("EmmyProviderSettings", () => {
     expect(screen.getByRole("button", { name: /LM Studio/ })).toHaveAttribute("aria-pressed", "true");
   });
 
+  it("clears an unsaved key on destination changes and blocks insecure settings", () => {
+    render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <EmmyProviderSettings />
+      </QueryClientProvider>,
+    );
+    const address = screen.getByLabelText(t("emmyBaseUrl"));
+    const submit = screen.getByRole("button", { name: t("emmyUpdateApi") });
+    const key = () => screen.getByLabelText(t("emmyApiKey"));
+    fireEvent.change(key(), { target: { value: "test-only-key" } });
+    fireEvent.click(screen.getByRole("button", { name: "Groq" }));
+    expect(key()).toHaveValue("");
+    for (const baseUrl of ["http://public.example.test", "https://example.test/v1?key=sample", "https://user@example.test"]) {
+      fireEvent.change(address, { target: { value: baseUrl } });
+      expect(submit).toBeDisabled();
+      expect(address).toHaveAttribute("aria-invalid", "true");
+    }
+    fireEvent.change(address, { target: { value: "http://[::1]:11434/v1" } });
+    expect(submit).toBeEnabled();
+  });
+
   it("fills the address from a quick-setup preset", () => {
     render(
       <QueryClientProvider client={createAppQueryClient()}>

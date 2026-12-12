@@ -89,8 +89,11 @@ pub(crate) fn save_resume(
     transaction
         .execute(
             "DELETE FROM resumes WHERE is_primary = 0 AND id NOT IN (
-               SELECT id FROM resumes ORDER BY imported_at DESC LIMIT ?1)",
-            [i64::try_from(MAX_RESUMES).unwrap_or(10)],
+               SELECT id FROM resumes WHERE is_primary = 0
+               ORDER BY imported_at DESC, rowid DESC LIMIT ?1)",
+            // The new primary has its own slot. Timestamps have second
+            // precision, so use insertion order to break ties during a burst.
+            [i64::try_from(MAX_RESUMES - 1).unwrap_or(9)],
         )
         .map_err(db)?;
     transaction.commit().map_err(db)?;
@@ -136,7 +139,7 @@ pub(crate) fn primary_resume(connection: &Connection) -> Result<Option<StoredRes
     connection
         .query_row(
             "SELECT id, file_name, format, imported_at, text, parsed_json FROM resumes
-             ORDER BY is_primary DESC, imported_at DESC LIMIT 1",
+             ORDER BY is_primary DESC, imported_at DESC, rowid DESC LIMIT 1",
             [],
             read_resume,
         )
@@ -151,7 +154,7 @@ pub(crate) fn list_resumes(connection: &Connection) -> Result<Vec<ResumeSummary>
         .prepare(
             "SELECT id, file_name, format, imported_at, is_primary,
                     json_array_length(parsed_json, '$.skills'), coalesce(json_extract(parsed_json, '$.wordCount'), 0)
-             FROM resumes ORDER BY is_primary DESC, imported_at DESC",
+             FROM resumes ORDER BY is_primary DESC, imported_at DESC, rowid DESC",
         )
         .map_err(db)?;
     let rows = statement
@@ -192,21 +195,22 @@ pub(crate) fn set_primary_resume(connection: &Connection, id: &str) -> Result<()
 }
 
 pub(crate) fn delete_resume(connection: &Connection, id: &str) -> Result<(), IpcError> {
-    let removed = connection
+    let transaction = connection.unchecked_transaction().map_err(db)?;
+    let removed = transaction
         .execute("DELETE FROM resumes WHERE id = ?1", [id])
         .map_err(db)?;
     if removed == 0 {
         return Err(IpcError::NotFound);
     }
     // Keep exactly one primary resume when any remain.
-    connection
+    transaction
         .execute(
-            "UPDATE resumes SET is_primary = 1 WHERE id = (SELECT id FROM resumes ORDER BY imported_at DESC LIMIT 1)
+            "UPDATE resumes SET is_primary = 1 WHERE id = (SELECT id FROM resumes ORDER BY imported_at DESC, rowid DESC LIMIT 1)
                AND NOT EXISTS (SELECT 1 FROM resumes WHERE is_primary = 1)",
             [],
         )
         .map_err(db)?;
-    Ok(())
+    transaction.commit().map_err(db)
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -396,6 +400,39 @@ mod tests {
 
     use super::*;
     use crate::{resume::parse_resume, user::UserStore};
+
+    #[test]
+    fn rapid_imports_keep_exactly_ten_and_promote_the_latest_remaining_resume() {
+        let directory = tempfile::tempdir().expect("temp");
+        let store = UserStore::for_test(directory.path().join("user.sqlite"));
+        let connection = store.connection().expect("connection");
+        let text = "Candidate\nBackend Engineer\nSkills: Rust, SQL, Python";
+        let parsed = parse_resume(text);
+        for index in 0..12 {
+            save_resume(
+                &connection,
+                &format!("{index}.txt"),
+                ResumeFormat::Txt,
+                text,
+                &parsed,
+            )
+            .expect("store");
+            connection
+                .execute(
+                    "UPDATE resumes SET imported_at = '2020-01-01T00:00:00Z'",
+                    [],
+                )
+                .expect("same timestamp");
+        }
+        let rows = list_resumes(&connection).expect("list");
+        assert_eq!(rows.len(), MAX_RESUMES);
+        assert_eq!(rows[0].file_name, "11.txt");
+        assert_eq!(rows.last().expect("oldest").file_name, "2.txt");
+        delete_resume(&connection, &rows[0].id).expect("remove primary");
+        let remaining = list_resumes(&connection).expect("remaining");
+        assert_eq!(remaining[0].file_name, "10.txt");
+        assert_eq!(remaining.iter().filter(|item| item.is_primary).count(), 1);
+    }
 
     #[test]
     fn resumes_keep_one_primary_and_documents_round_trip() {

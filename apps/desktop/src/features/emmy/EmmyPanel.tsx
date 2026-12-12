@@ -1,12 +1,14 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  ArrowUpRight,
   Bookmark,
   ChevronDown,
-  ChevronsRight,
+  X,
+  Search,
   CircleGauge,
   FileSearch,
   GitCompareArrows,
+  Maximize2,
+  Minimize2,
   Plus,
   RotateCcw,
   Settings,
@@ -19,27 +21,49 @@ import { useAppUiStore } from "@/app/store/appUiStore";
 import { Button } from "@/components/ui/button";
 import { EmmyMascot } from "@/features/emmy/EmmyMascot";
 import { EmmyTimeline } from "@/features/emmy/EmmyTimeline";
+import { canReplayConversation } from "@/features/emmy/sourcePolicy";
 import { emmyConversationQueryKey, emmyConversationsQueryKey, useEmmyConfiguration } from "@/features/emmy/hooks";
 
 import { emmyApi } from "@/lib/emmy";
 import type { EmmyConversation, EmmyState, EmmyStateEvent, EmmyTurnResult, ShortlistPreview } from "@/lib/emmy";
-import { t } from "@/lib/i18n";
+import { getLocaleTag, t } from "@/lib/i18n";
 import type { MessageKey } from "@/lib/i18n";
 
 const starterReplies = [
-  { icon: FileSearch, labelKey: "emmyToolSearch", replyKey: "emmyStarterFind" },
-  { icon: GitCompareArrows, labelKey: "emmyToolCompare", replyKey: "emmyStarterCompare" },
-  { icon: CircleGauge, labelKey: "emmyToolMatch", replyKey: "emmyStarterMatch" },
-  { icon: Bookmark, labelKey: "shortlist", replyKey: "emmyStarterShortlist" },
+  { icon: FileSearch, labelKey: "emmyPromptFind", replyKey: "emmyPromptSearchText" },
+  { icon: GitCompareArrows, labelKey: "emmyPromptCompare", replyKey: "emmyStarterCompare" },
+  { icon: CircleGauge, labelKey: "emmyPromptMatch", replyKey: "emmyStarterMatch" },
+  { icon: Bookmark, labelKey: "emmyPromptSaved", replyKey: "emmyStarterShortlist" },
 ] as const satisfies ReadonlyArray<{ icon: LucideIcon; labelKey: MessageKey; replyKey: MessageKey }>;
+
+// Temporary drafts stay local to the query client, never in settings, IPC or localStorage.
+const draftsKey = ["emmy", "composer-drafts"] as const;
+type Drafts = { activeId: string | null; values: Record<string, string> };
 
 export function EmmyPanel({ onClose }: { onClose(): void }) {
   const configuration = useEmmyConfiguration();
   const queryClient = useQueryClient();
   const setScreen = useAppUiStore((state) => state.setScreen);
   const selectJob = useAppUiStore((state) => state.selectJob);
-  const [activeId, setActiveId] = useState<string | null>(null);
-  const [draft, setDraft] = useState("");
+  const expanded = useAppUiStore((s) => s.emmyExpanded);
+  const panelOpen = useAppUiStore((s) => s.emmyOpen);
+  const [sendFailed, setSendFailed] = useState(false);
+  const [drafts, setDrafts] = useState<Drafts>(() =>
+    queryClient.getQueryData<Drafts>(draftsKey) ?? { activeId: null, values: {} },
+  );
+  const [activeId, setActiveId] = useState(drafts.activeId);
+  const draft = drafts.values[activeId ?? "new"] ?? "";
+  const [historyQuery, setHistoryQuery] = useState("");
+
+  function setDraft(value: string): void {
+    const id = activeId ?? "new";
+    const values = { ...drafts.values };
+    if (value) values[id] = value;
+    else delete values[id];
+    const next = { activeId: value ? activeId : null, values };
+    setDrafts(next);
+    queryClient.setQueryData(draftsKey, next);
+  }
   const [optimisticText, setOptimisticText] = useState<string | null>(null);
   const [liveEvent, setLiveEvent] = useState<EmmyStateEvent | null>(null);
   const [revealMessageId, setRevealMessageId] = useState<string | null>(null);
@@ -57,6 +81,10 @@ export function EmmyPanel({ onClose }: { onClose(): void }) {
     retry: false,
     staleTime: 15_000,
   });
+  const history = useMemo(() => {
+    const query = historyQuery.trim().toLocaleLowerCase();
+    return conversations.data?.filter((item) => item.title.toLocaleLowerCase().includes(query)) ?? [];
+  }, [conversations.data, historyQuery]);
   const resolvedActiveId = activeId;
   const conversation = useQuery({
     enabled: resolvedActiveId !== null && configuration.data?.available === true,
@@ -94,11 +122,11 @@ export function EmmyPanel({ onClose }: { onClose(): void }) {
     if (!historyOpen) return;
     const frame = window.requestAnimationFrame(() => {
       const popover = historyPopoverRef.current;
-      const firstButton = popover?.querySelector<HTMLButtonElement>("button");
-      (firstButton ?? popover)?.focus();
+      const firstControl = popover?.querySelector<HTMLElement>("input, button");
+      (firstControl ?? popover)?.focus();
     });
     const closeOnEscape = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || event.isComposing) return;
       event.preventDefault();
       setHistoryOpen(false);
       window.requestAnimationFrame(() => historyButtonRef.current?.focus());
@@ -119,10 +147,15 @@ export function EmmyPanel({ onClose }: { onClose(): void }) {
   }, [historyOpen]);
 
   const available = configuration.data?.available === true;
+  useEffect(() => {
+    if (available && !composerRef.current?.closest("[inert]")) composerRef.current?.focus({ preventScroll: true });
+  }, [available, expanded, panelOpen]);
+
   const mascotState: EmmyState = !available ? "offline" : (liveEvent?.state ?? (busy ? "thinking" : "idle"));
   const stateLabel = labelForState(mascotState);
   const messages = conversation.data?.messages ?? [];
   const hasTimeline = messages.length > 0 || optimisticText !== null || busy;
+  const welcome = available && !hasTimeline && !conversation.isError && !(activeId && conversation.isPending);
   const conversationTitle = useMemo(
     () => conversations.data?.find((item) => item.id === resolvedActiveId)?.title ?? t("emmyNewConversation"),
     [conversations.data, resolvedActiveId],
@@ -143,6 +176,7 @@ export function EmmyPanel({ onClose }: { onClose(): void }) {
     const text = rawText.trim();
     if (!available || busy || text.length === 0) return;
     setBusy(true);
+    setSendFailed(false);
     setDraft("");
     setOptimisticText(text);
     setLiveEvent({ state: "thinking", tool: null, step: 0 });
@@ -161,6 +195,8 @@ export function EmmyPanel({ onClose }: { onClose(): void }) {
         queryClient.invalidateQueries({ queryKey: emmyConversationQueryKey(result.conversationId) }),
       ]);
     } catch {
+      setSendFailed(true);
+      setDraft(text);
       setLiveEvent({ state: "error", tool: null, step: 0 });
     } finally {
       setOptimisticText(null);
@@ -180,11 +216,20 @@ export function EmmyPanel({ onClose }: { onClose(): void }) {
     void sendText(draft);
   }
 
+  function insertPrompt(text: string): void {
+    setDraft((draft.trim() ? draft.trimEnd() + "\n" + text : text).slice(0, 4_000));
+    requestAnimationFrame(() => {
+      const composer = composerRef.current;
+      composer?.focus();
+      if (composer) composer.setSelectionRange(composer.value.length, composer.value.length);
+    });
+  }
+
   function startNewConversation(): void {
     if (busy) return;
     setHistoryOpen(false);
     setActiveId(null);
-    setDraft("");
+    setSendFailed(false);
     setOptimisticText(null);
     setRevealMessageId(null);
     setLiveEvent(available ? { state: "idle", tool: null, step: 0 } : null);
@@ -229,16 +274,31 @@ export function EmmyPanel({ onClose }: { onClose(): void }) {
   return (
     <aside
       aria-label={t("emmyPanelLabel")}
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || historyOpen || event.defaultPrevented || event.nativeEvent.isComposing) return;
+        event.preventDefault();
+        if (expanded) useAppUiStore.setState({ emmyExpanded: false });
+        else onClose();
+      }}
       className="emmy-panel relative flex h-full min-w-0 flex-col bg-[var(--surface)]"
+      data-available={available}
     >
       <header className="emmy-header relative">
+        <span className="emmy-brand">Emmy AI</span>
+        <span className="action-divider" />
+        {!available && <span className="emmy-connection">{t(configuration.isPending ? "aiChecking" : "aiOffline")}</span>}
         <Button
           aria-controls="emmy-history-popover"
+          hidden={!available}
           aria-expanded={historyOpen}
           aria-label={t("emmyHistory")}
           className="group min-w-0 flex-1 justify-start gap-1.5 px-1.5 text-[13px] font-semibold"
-          disabled={!available}
-          onClick={() => setHistoryOpen((open) => !open)}
+          disabled={!available || busy || confirmationPending !== null}
+          onClick={() => {
+            setHistoryQuery("");
+            setHistoryOpen((open) => !open);
+          }}
+          title={t("emmyHistory")}
           ref={historyButtonRef}
           type="button"
           variant="ghost"
@@ -253,15 +313,26 @@ export function EmmyPanel({ onClose }: { onClose(): void }) {
         <Button
           aria-label={t("emmyNewConversation")}
           className="size-7 px-0"
-          disabled={!available || busy}
+          title={t("emmyNewConversation")}
+          hidden={!available}
+          disabled={!available || busy || confirmationPending !== null}
           onClick={startNewConversation}
           type="button"
           variant="ghost"
         >
           <Plus aria-hidden="true" className="size-4" />
         </Button>
-        <Button aria-label={t("closeEmmy")} className="size-7 px-0" onClick={onClose} type="button" variant="ghost">
-          <ChevronsRight aria-hidden="true" className="size-4" />
+        <Button
+          icon
+          variant="ghost"
+          aria-label={t(expanded ? "dockChat" : "showChat")}
+          title={t(expanded ? "dockChat" : "showChat")}
+          onClick={() => useAppUiStore.setState({ emmyExpanded: !expanded })}
+        >
+          {expanded ? <Minimize2 aria-hidden /> : <Maximize2 aria-hidden />}
+        </Button>
+        <Button aria-label={t("closeEmmy")} title={t("closeEmmy")} className="size-7 px-0" onClick={onClose} type="button" variant="ghost">
+          <X aria-hidden="true" className="size-4" />
         </Button>
         {historyOpen ? (
           <div
@@ -278,18 +349,30 @@ export function EmmyPanel({ onClose }: { onClose(): void }) {
             role="region"
             tabIndex={-1}
           >
-            <p className="border-b border-[var(--line)] px-3 py-2 text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--text-tertiary)]">
-              {t("emmyRecentConversations")}
-            </p>
-            <div className="max-h-64 overflow-y-auto p-1">
-              {conversations.data?.length ? (
-                conversations.data.map((item) => (
+            {(conversations.data?.length ?? 0) > 3 ? (
+              <label className="emmy-history-search">
+                <Search aria-hidden="true" />
+                <input
+                  type="search"
+                  aria-label={t("emmyFindChat")}
+                  placeholder={t("emmyFindChat")}
+                  value={historyQuery}
+                  onChange={(event) => setHistoryQuery(event.currentTarget.value)}
+                />
+              </label>
+            ) : (
+              <p className="emmy-history-label">{t("emmyRecentConversations")}</p>
+            )}
+            <div className="emmy-history-list">
+              {history.length ? (
+                history.map((item) => (
                   <button
                     aria-current={item.id === resolvedActiveId ? "true" : undefined}
                     className="block w-full rounded-[var(--r-2)] px-2 py-2 text-left text-[13px] leading-4 text-[var(--text-secondary)] hover:bg-[var(--hover)] aria-[current=true]:bg-[var(--active)] aria-[current=true]:text-[var(--text)]"
                     key={item.id}
                     onClick={() => {
                       setActiveId(item.id);
+                      setSendFailed(false);
                       setRevealMessageId(null);
                       setHistoryOpen(false);
                       requestAnimationFrame(() => historyButtonRef.current?.focus());
@@ -297,111 +380,135 @@ export function EmmyPanel({ onClose }: { onClose(): void }) {
                     type="button"
                   >
                     <span className="block truncate font-medium">{item.title}</span>
-                    <span className="mt-0.5 block text-[10px] text-[var(--text-tertiary)]">
-                      {new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "short" }).format(
+                    <span className="mt-0.5 block text-xs text-[var(--text-tertiary)]">
+                      {new Intl.DateTimeFormat(getLocaleTag(), { day: "numeric", month: "short" }).format(
                         new Date(item.updatedAt),
                       )}
                     </span>
                   </button>
                 ))
               ) : (
-                <p className="px-2 py-4 text-center text-xs text-[var(--text-tertiary)]">{t("emmyHistoryEmpty")}</p>
+                <p className="emmy-history-label">{t(historyQuery ? "emmyNoChats" : "emmyHistoryEmpty")}</p>
               )}
             </div>
           </div>
         ) : null}
       </header>
 
-      {configuration.isPending ? (
-        <div aria-label={t("aiChecking")} className="flex min-h-0 flex-1 flex-col gap-3 p-3" role="status">
-          <div className="h-20 animate-pulse rounded-[var(--r-2)] bg-[var(--surface)]" />
-          <div className="h-28 animate-pulse rounded-[var(--r-2)] bg-[var(--surface)]" />
-        </div>
-      ) : !available ? (
-        <OfflineState onSettings={openSettings} />
-      ) : conversation.isError ? (
-        <div className="grid min-h-0 flex-1 place-items-center p-6 text-center">
-          <div>
-            <EmmyMascot className="mx-auto size-24" state="error" />
-            <p className="mt-3 text-sm font-semibold">{t("emmyConversationError")}</p>
-            <Button className="mt-3" onClick={() => void conversation.refetch()} type="button" variant="default">
-              <RotateCcw aria-hidden="true" className="size-4" />
-              {t("profileRetry")}
-            </Button>
+      <div className="emmy-thread" data-welcome={welcome}>
+        {configuration.isPending ? (
+          <div aria-label={t("aiChecking")} className="flex min-h-0 flex-1 flex-col gap-3 p-3" role="status">
+            <div className="h-20 animate-pulse rounded-[var(--r-2)] bg-[var(--surface)]" />
+            <div className="h-28 animate-pulse rounded-[var(--r-2)] bg-[var(--surface)]" />
           </div>
-        </div>
-      ) : conversation.isPending && resolvedActiveId ? (
-        <div aria-label={t("emmyConversationLoading")} className="flex min-h-0 flex-1 flex-col gap-3 p-3" role="status">
-          <div className="ml-auto h-12 w-3/4 animate-pulse rounded-[var(--r-2)] bg-[var(--surface)]" />
-          <div className="h-20 w-5/6 animate-pulse rounded-[var(--r-2)] bg-[var(--surface)]" />
-        </div>
-      ) : hasTimeline ? (
-        <EmmyTimeline
-          confirmationPending={confirmationPending}
-          liveEvent={busy ? liveEvent : null}
-          messages={messages}
-          onConfirm={(preview, confirmed) => void confirmShortlist(preview, confirmed)}
-          onOpenJob={openJob}
-          onQuickReply={(reply) => void sendText(reply)}
-          onRevealComplete={(messageId) => {
-            setRevealMessageId((current) => (current === messageId ? null : current));
-          }}
-          optimisticText={optimisticText}
-          revealMessageId={revealMessageId}
-        />
-      ) : (
-        <WelcomeState onReply={(reply) => void sendText(reply)} />
-      )}
-
-      <form className="px-4 pb-4 pt-2" onSubmit={submit}>
-        <div className="emmy-composer-shell flex min-h-12 items-end gap-2 rounded-[var(--r-2)] border border-[var(--line-strong)] bg-[var(--surface-2)] py-2 pl-3 pr-2">
-          <label className="sr-only" htmlFor="emmy-composer">
-            {available ? t("emmyInputPlaceholder") : t("emmyUnavailable")}
-          </label>
-          <textarea
-            aria-label={available ? t("emmyInputPlaceholder") : t("emmyUnavailable")}
-            className="block max-h-32 min-h-8 min-w-0 flex-1 resize-none overflow-y-auto bg-transparent px-0.5 py-1.5 text-[13px] leading-5 text-[var(--text)] outline-none placeholder:text-[var(--text-placeholder)] disabled:text-[var(--text-disabled)]"
-            disabled={!available || busy}
-            id="emmy-composer"
-            maxLength={4_000}
-            onBlur={() => {
-              if (available && !busy) setLiveEvent({ state: "idle", tool: null, step: 0 });
+        ) : !available ? (
+          <OfflineState onSettings={openSettings} />
+        ) : conversation.isError ? (
+          <div className="grid min-h-0 flex-1 place-items-center p-6 text-center">
+            <div>
+              <EmmyMascot className="mx-auto size-24" state="error" />
+              <p className="mt-3 text-sm font-semibold">{t("emmyConversationError")}</p>
+              <Button className="mt-3" onClick={() => void conversation.refetch()} type="button" variant="default">
+                <RotateCcw aria-hidden="true" className="size-4" />
+                {t("profileRetry")}
+              </Button>
+            </div>
+          </div>
+        ) : conversation.isPending && resolvedActiveId ? (
+          <div aria-label={t("emmyConversationLoading")} className="flex min-h-0 flex-1 flex-col gap-3 p-3" role="status">
+            <div className="ml-auto h-12 w-3/4 animate-pulse rounded-[var(--r-2)] bg-[var(--surface)]" />
+            <div className="h-20 w-5/6 animate-pulse rounded-[var(--r-2)] bg-[var(--surface)]" />
+          </div>
+        ) : hasTimeline ? (
+          <EmmyTimeline
+            key={resolvedActiveId ?? "new"}
+            confirmationPending={confirmationPending}
+            liveEvent={busy ? liveEvent : null}
+            messages={messages}
+            onConfirm={(preview, confirmed) => void confirmShortlist(preview, confirmed)}
+            onOpenJob={openJob}
+            onQuickReply={(reply) => draft.trim() ? insertPrompt(reply) : void sendText(reply)}
+            onRevealComplete={(messageId) => {
+              setRevealMessageId((current) => (current === messageId ? null : current));
             }}
-            onChange={(event) => setDraft(event.currentTarget.value)}
-            onFocus={() => {
-              if (available && !busy) setLiveEvent({ state: "listening", tool: null, step: 0 });
-            }}
-            onKeyDown={handleComposerKeyDown}
-            placeholder={available ? t("emmyInputPlaceholder") : t("emmyOfflineInputPlaceholder")}
-            ref={composerRef}
-            rows={1}
-            value={draft}
+            optimisticText={optimisticText}
+            revealMessageId={revealMessageId}
           />
-          <button
-            aria-label={busy ? t("emmyWorking") : t("emmySend")}
-            className="emmy-send-button group grid size-8 shrink-0 place-items-center rounded-[var(--r-2)] border border-[var(--text)] bg-[var(--text)] text-[var(--bg)] transition-[transform,opacity,background-color,border-color,box-shadow] duration-300 ease-[var(--ease)] active:scale-[0.96] hover:opacity-90 disabled:border-[var(--line)] disabled:bg-[var(--surface-3)] disabled:text-[var(--text-disabled)] disabled:active:scale-100"
-            disabled={!available || busy || draft.trim().length === 0}
-            type="submit"
-          >
-            <svg aria-hidden="true" className="size-4" fill="none" viewBox="0 0 20 20">
-              <path
-                d="M4 10 10 4l6 6M10 5v11"
-                stroke="currentColor"
-                strokeLinecap="square"
-                strokeLinejoin="miter"
-                strokeWidth="1.6"
-              />
-            </svg>
-          </button>
-        </div>
-      </form>
+        ) : (
+          <div className="emmy-welcome">
+            <EmmyMascot className="emmy-welcome-mascot" interactive state="idle" trackPointer />
+            <h2 className="emmy-welcome-title">{t("emmyWelcomeTitle")}</h2>
+          </div>
+        )}
+
+        <form className="emmy-form" onSubmit={submit} hidden={!available}>
+          {!canReplayConversation(messages) && (
+            <p className="mb-2 text-xs text-[var(--text-secondary)]" role="status">
+              {getLocaleTag().startsWith("ru")
+                ? "История остаётся на устройстве. Emmy увидит только новое сообщение. Для диалога с памятью начните новый чат."
+                : "History stays on this device. Emmy sees only the new message. Start a new chat to use memory."}
+            </p>
+          )}
+          {sendFailed && (
+            <p className="field-error mb-2" role="alert">
+              {t("sendFailed")}
+            </p>
+          )}
+          <div className="emmy-composer-shell">
+            <label className="sr-only" htmlFor="emmy-composer">
+              {available ? t("emmyInputPlaceholder") : t("emmyUnavailable")}
+            </label>
+            <textarea
+              aria-label={available ? t("emmyInputPlaceholder") : t("emmyUnavailable")}
+              className="block max-h-32 min-h-8 min-w-0 flex-1 resize-none overflow-y-auto bg-transparent px-0.5 py-1.5 text-[13px] leading-5 text-[var(--text)] outline-none placeholder:text-[var(--text-placeholder)] disabled:text-[var(--text-disabled)]"
+              disabled={!available || busy}
+              id="emmy-composer"
+              maxLength={4_000}
+              onBlur={() => {
+                if (available && !busy) setLiveEvent({ state: "idle", tool: null, step: 0 });
+              }}
+              onChange={(event) => setDraft(event.currentTarget.value)}
+              onFocus={() => {
+                if (available && !busy) setLiveEvent({ state: "listening", tool: null, step: 0 });
+              }}
+              onKeyDown={handleComposerKeyDown}
+              placeholder={available ? t("emmyInputPlaceholder") : t("emmyOfflineInputPlaceholder")}
+              ref={composerRef}
+              rows={1}
+              value={draft}
+            />
+            <div className="composer-controls">
+              <span className="composer-hint">
+                {draft.length >= 3_500 ? draft.length + " / 4 000" : busy ? t("emmyWorking") : available ? t("composerHint") : t("aiOffline")}
+              </span>
+              <button
+                aria-label={busy ? t("emmyWorking") : t("emmySend")}
+                className="emmy-send-button group grid size-8 shrink-0 place-items-center rounded-[var(--r-2)] border border-[var(--text)] bg-[var(--text)] text-[var(--bg)] transition-[transform,opacity,background-color,border-color,box-shadow] duration-300 ease-[var(--ease)] active:scale-[0.96] hover:opacity-90 disabled:border-[var(--line)] disabled:bg-[var(--surface-3)] disabled:text-[var(--text-disabled)] disabled:active:scale-100"
+                disabled={!available || busy || draft.trim().length === 0}
+                type="submit"
+              >
+                <svg aria-hidden="true" className="size-4" fill="none" viewBox="0 0 20 20">
+                  <path
+                    d="M4 10 10 4l6 6M10 5v11"
+                    stroke="currentColor"
+                    strokeLinecap="square"
+                    strokeLinejoin="miter"
+                    strokeWidth="1.6"
+                  />
+                </svg>
+              </button>
+            </div>
+          </div>
+        </form>
+        {welcome && <StarterReplies onReply={insertPrompt} />}
+      </div>
     </aside>
   );
 }
 
 function OfflineState({ onSettings }: { onSettings(): void }) {
   return (
-    <div className="flex min-h-0 flex-1 flex-col justify-end px-5 pb-5">
+    <div className="emmy-offline">
       <EmmyMascot className="size-36" interactive state="offline" trackPointer />
       <h2 className="mt-3 max-w-64 text-[21px] font-bold leading-7 tracking-[-0.025em]">{t("emmyOfflineTitle")}</h2>
       <p className="mt-2 max-w-72 text-[13px] leading-5 text-[var(--text-secondary)]">{t("emmyOfflineDescription")}</p>
@@ -413,40 +520,21 @@ function OfflineState({ onSettings }: { onSettings(): void }) {
   );
 }
 
-function WelcomeState({ onReply }: { onReply(reply: string): void }) {
+function StarterReplies({ onReply }: { onReply(reply: string): void }) {
   return (
-    <div className="scroll-region flex min-h-0 flex-1 flex-col justify-end overflow-y-auto px-5 pb-4">
-      <div className="emmy-welcome">
-        <EmmyMascot className="emmy-welcome-mascot size-36" interactive state="idle" trackPointer />
-        <h2 className="emmy-welcome-title mt-3 text-[18px] font-bold leading-6 tracking-[-0.025em]">
-          {t("emmyWelcomeTitle")}
-        </h2>
-        <div aria-label={t("emmyWelcomeTitle")} className="emmy-starter-list mt-4" role="group">
-          {starterReplies.map(({ icon: Icon, labelKey, replyKey }) => {
-            const label = t(labelKey);
-            const reply = t(replyKey);
-            return (
-              <button
-                aria-label={reply}
-                className="emmy-starter-row group flex h-9 w-full items-center gap-3 rounded-[var(--r-2)] px-1.5 text-left text-[13px] text-[var(--text-secondary)] hover:bg-[var(--hover)] hover:text-[var(--text)] active:scale-[0.99]"
-                key={replyKey}
-                onClick={() => onReply(reply)}
-                type="button"
-              >
-                <Icon
-                  aria-hidden="true"
-                  className="size-4 shrink-0 text-[var(--text-tertiary)] transition-transform duration-300 ease-[var(--ease)] group-hover:-translate-y-px group-hover:text-[var(--text)]"
-                />
-                <span className="min-w-0 flex-1 truncate font-medium">{label}</span>
-                <ArrowUpRight
-                  aria-hidden="true"
-                  className="size-3.5 shrink-0 translate-x-1 text-[var(--text-disabled)] opacity-0 transition-[transform,opacity] duration-300 ease-[var(--ease)] group-hover:translate-x-0 group-hover:opacity-100"
-                />
-              </button>
-            );
-          })}
-        </div>
-      </div>
+    <div aria-label={t("emmyWelcomeTitle")} className="emmy-starter-list" role="group">
+      {starterReplies.map(({ icon: Icon, labelKey, replyKey }) => (
+        <button
+          className="emmy-starter-row"
+          key={replyKey}
+          onClick={() => onReply(t(replyKey))}
+          title={t(replyKey)}
+          type="button"
+        >
+          <Icon aria-hidden="true" />
+          {t(labelKey)}
+        </button>
+      ))}
     </div>
   );
 }

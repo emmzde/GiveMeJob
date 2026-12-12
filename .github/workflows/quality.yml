@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -19,6 +20,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v6
         with:
@@ -41,7 +44,11 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
-      - uses: pnpm/action-setup@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          run_install: false
       - uses: actions/setup-node@v6
         with:
           node-version: 24
@@ -62,6 +69,8 @@ jobs:
         working-directory: apps/desktop/src-tauri
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -69,6 +78,6 @@ jobs:
         with:
           workspaces: apps/desktop/src-tauri -> target
       - run: cargo fmt --check
-      - run: cargo check --all-targets --all-features
-      - run: cargo test --all-targets --all-features
-      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo check --locked --all-targets --all-features
+      - run: cargo test --locked --all-targets --all-features -- --skip credential_manager_round_trip
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings

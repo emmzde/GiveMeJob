@@ -192,9 +192,12 @@ pub(crate) fn search_catalog(
         .map(|cursor| decode_cursor(cursor, catalog_version, &fingerprint, parts.effective_sort))
         .transpose()?;
 
+    // Page one needs an exact count. A second MATCH and job/meta join for it
+    // would repeat the most expensive part of a broad relevance search.
     let count_in_page = request.cursor.is_none()
-        && (!request.locations.is_empty() || request.salary_min_usd_year.is_some())
-        && parts.effective_sort != EffectiveSort::Relevance;
+        && (parts.effective_sort == EffectiveSort::Relevance
+            || !request.locations.is_empty()
+            || request.salary_min_usd_year.is_some());
     let mut total = if request.cursor.is_none() && !count_in_page {
         let count_sql = format!("SELECT count(*) {} {}", parts.from, parts.where_clause);
         let count: i64 = connection
@@ -254,6 +257,9 @@ pub(crate) fn search_catalog(
     let cursor_where = cursor_clause(position.as_ref(), &mut parameters)?;
     parameters.push(Value::Integer(i64::from(request.limit) + 1));
     let sql = if count_in_page {
+        // Compute FTS5 bm25 in its own MATCH context (not a window query).
+        // Count the same narrow, materialized rows once, then look up full
+        // summaries for the top limit + 1 only. Keep the lookahead cursor.
         let selected_order = order_by.replace("page.", "selected.");
         format!(
             "WITH page AS MATERIALIZED (
@@ -262,7 +268,6 @@ pub(crate) fn search_catalog(
                 {exact_title_sql} AS exact_title,
                 {exact_skill_sql} AS exact_skill_matches,
                 {sort_number} AS sort_number, {sort_text} AS sort_text,
-                count(*) OVER () AS total_count,
                 {status_sql} AS job_status, {first_seen_sql} AS job_first_seen
               {} {}
             ),
@@ -279,7 +284,7 @@ pub(crate) fn search_catalog(
               result_job.posted_at, result_job.source, result_job.attribution,
               selected.bm25_score, selected.exact_title,
               selected.exact_skill_matches, selected.sort_number,
-              selected.sort_text, selected.total_count,
+              selected.sort_text, (SELECT count(*) FROM page) AS total_count,
               selected.job_status, selected.job_first_seen
             FROM selected
             JOIN jobs AS result_job ON result_job.id = selected.id

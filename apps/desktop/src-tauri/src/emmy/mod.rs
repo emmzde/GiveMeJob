@@ -3,6 +3,7 @@ pub(crate) mod contracts;
 pub(crate) mod credentials;
 pub(crate) mod providers;
 pub(crate) mod router;
+mod source_policy;
 pub(crate) mod studio;
 pub(crate) mod tools;
 

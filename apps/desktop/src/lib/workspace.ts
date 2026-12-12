@@ -77,6 +77,7 @@ const statsSchema = z.object({
   interviewRate: z.number().nullable(),
   offerRate: z.number().nullable(),
   medianDaysToResponse: z.number().nullable(),
+  responseTimeSample: z.number().int().nonnegative().optional(),
   interviewsUpcoming: z.number(),
   weekly: z.array(z.object({ weekStart: z.string(), applied: z.number() })),
   bySource: z.array(z.object({ source: z.string(), applied: z.number(), responded: z.number() })),
@@ -188,6 +189,7 @@ export const workspaceKeys = {
   reminders: ["workspace", "reminders"] as const,
   interviews: ["workspace", "interviews"] as const,
   savedSearches: ["workspace", "saved-searches"] as const,
-  alerts: (id: string) => ["workspace", "alerts", id] as const,
+  alertLists: ["workspace", "alerts"] as const,
+  alerts: (id: string) => [...workspaceKeys.alertLists, id] as const,
   unread: ["workspace", "unread"] as const,
 };

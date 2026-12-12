@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import {
   BriefcaseBusiness,
   ChartNoAxesCombined,
@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { useAppUiStore } from "@/app/store/appUiStore";
 import { Button } from "@/components/ui/button";
+import { DataTable } from "@/components/ui/data-table";
 import { Metric, Ranking, Trend } from "@/components/ui/charts";
 import { EmptyState, Tabs } from "@/components/ui/controls";
 import { ResourceState } from "@/components/ui/resource";
@@ -25,13 +26,15 @@ import {
 } from "@/lib/career";
 import { remoteModeSchema, senioritySchema, type Seniority, type RemoteMode, type EmploymentType } from "@/lib/catalog";
 import { createSearchDraft } from "@/features/feed/searchDraft";
+import { LearningPractice } from "@/features/profile/LearningPractice";
+import { Evidence, ResultSources, SalarySample, SourcesAction } from "./Evidence";
 import {
   remoteModeLabels,
   seniorityLabels,
   employmentTypeLabels,
   formatSourceLabel,
 } from "@/features/feed/searchLabels";
-import { formatNumber as num, formatPercent as pct, formatUsdYear as usd, formatDate } from "@/lib/format";
+import { formatNumber as num, formatPercent as pct } from "@/lib/format";
 import { t, tf, type MessageKey } from "@/lib/i18n";
 import { getProfile, profileQueryKey } from "@/lib/profile";
 
@@ -47,9 +50,23 @@ const split = (value: string) =>
 
 function Filters({ filter, apply }: { filter: MarketFilter; apply: (v: MarketFilter) => void }) {
   const [expanded, set] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const additional = [
+    ...filter.skills,
+    ...filter.locations,
+    ...filter.remoteModes.map((mode) => remoteModeLabels[mode]),
+    ...filter.seniorities.map((level) => seniorityLabels[level]),
+  ];
   return (
     <form
-      className="grid gap-3"
+      className="market-query grid gap-3"
+      key={revision}
+      onReset={() => {
+        apply(empty);
+        set(false);
+        // Remount native form controls so resetting also clears defaults from a previous tab.
+        setRevision((value) => value + 1);
+      }}
       onSubmit={(e) => {
         e.preventDefault();
         const d = new FormData(e.currentTarget);
@@ -64,14 +81,14 @@ function Filters({ filter, apply }: { filter: MarketFilter; apply: (v: MarketFil
         });
       }}
     >
-      <div className="flex gap-2 items-center">
+      <div className="market-filters flex gap-2 items-center">
         <input
           className="input flex-1"
           type="search"
           name="role"
           maxLength={120}
           defaultValue={filter.role}
-          placeholder={t("jobTitle")}
+          placeholder={t("searchPlaceholder")}
           aria-label={t("jobTitle")}
         />
         <select className="select" aria-label={t("period")} name="days" defaultValue={filter.postedWithinDays ?? 0}>
@@ -82,18 +99,28 @@ function Filters({ filter, apply }: { filter: MarketFilter; apply: (v: MarketFil
             </option>
           ))}
         </select>
-        <Button aria-expanded={expanded} onClick={() => set(!expanded)}>
+        <Button aria-expanded={expanded} aria-controls="market-criteria" onClick={() => set(!expanded)}>
           <SlidersHorizontal />
           {t("filters")}
+          {additional.length > 0 && <span className="market-count">{additional.length}</span>}
         </Button>
         <Button type="submit" variant="primary">
           {t("filtersApply")}
         </Button>
-        <Button variant="ghost" type="reset" onClick={() => apply(empty)}>
+        <Button variant="ghost" type="reset">
           {t("clear")}
         </Button>
       </div>
-      <div hidden={!expanded}>
+      {!expanded && additional.length > 0 && (
+        <div className="chips market-criteria-summary">
+          {additional.map((label, index) => (
+            <button type="button" className="chip" key={index} onClick={() => set(true)}>
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+      <div id="market-criteria" hidden={!expanded}>
         <div className="panel p-4 grid gap-3">
           <div className="grid grid-cols-2 gap-3">
             <label className="field">
@@ -115,22 +142,24 @@ function Filters({ filter, apply }: { filter: MarketFilter; apply: (v: MarketFil
               />
             </label>
           </div>
-          <div className="flex flex-wrap gap-3">
+          <fieldset className="market-group">
+            <legend>{t("workMode")}</legend>
             {remoteModeSchema.options.map((v) => (
               <label key={v} className="check">
                 <input defaultChecked={filter.remoteModes.includes(v)} type="checkbox" name="modes" value={v} />
                 {remoteModeLabels[v]}
               </label>
             ))}
-          </div>
-          <div className="flex flex-wrap gap-3">
+          </fieldset>
+          <fieldset className="market-group">
+            <legend>{t("seniority")}</legend>
             {senioritySchema.options.map((v) => (
               <label key={v} className="check">
                 <input defaultChecked={filter.seniorities.includes(v)} type="checkbox" name="levels" value={v} />
                 {seniorityLabels[v]}
               </label>
             ))}
-          </div>
+          </fieldset>
         </div>
       </div>
     </form>
@@ -145,24 +174,28 @@ function Overview({ m, filter }: { m: MarketOverview; filter: MarketFilter }) {
       <div className="metrics">
         <Metric
           icon={<BriefcaseBusiness />}
-          label={t("totalJobs")}
+          label={t("jobs")}
           value={num(m.total)}
-          detail={filter.role || t("freshnessOpenHint")}
+          detail={filter.role || t("postedAnyTime")}
         />
         <Metric
           icon={<Wallet />}
           label={t("withSalary")}
           value={num(m.withSalary)}
-          detail={tf("salaryShare", { percent: pct(m.withSalary / m.total) })}
+          detail={pct(m.withSalary / m.total) + " · " + tf("marketSalaryN", { count: num(m.withSalary), total: num(m.total) })}
         />
         <Metric
           icon={<CircleDollarSign />}
           label={t("medianSalary")}
           value={m.salary ? amount(m.salary.median) : "—"}
-          detail={t("perYearUsd")}
+          detail={m.salary ? t("marketPlanEstimate") + " · " + t("perYearUsd") : t("noSample")}
         />
       </div>
-      <Trend label={t("weeklyJobs")} data={m.weekly} />
+      {m.weekly.length > 0 && (
+        <Trend label={t("weeklyJobs")} data={m.weekly.map((week) => ({
+          ...week, weekStart: week.weekStart.slice(0, 10) + "T00:00:00",
+        }))} />
+      )}
       <div className="report-grid">
         <Ranking label={t("workMode")} items={modes} />
         <Ranking
@@ -173,7 +206,7 @@ function Overview({ m, filter }: { m: MarketOverview; filter: MarketFilter }) {
           label={t("skillsDemand")}
           items={m.skills.slice(0, 8).map((x) => ({ key: x.skill, count: x.count }))}
           select={(skill) =>
-            run(createSearchDraft({ ...filter, text: filter.role, skills: [...new Set([...filter.skills, skill])] }))
+            run(createSearchDraft({ ...filter, text: filter.role, skills: [skill] }))
           }
         />
         <Ranking label={t("sources")} items={m.sources.map((s) => ({ ...s, key: formatSourceLabel(s.key) }))} />
@@ -191,18 +224,27 @@ function Overview({ m, filter }: { m: MarketOverview; filter: MarketFilter }) {
           label={t("seniority")}
           items={m.bySeniority.map((x) => ({ ...x, key: seniorityLabels[x.key as Seniority] ?? x.key }))}
         />
-        <Ranking label={t("country")} items={m.byCountry} />
+        <Ranking
+          label={t("country")}
+          items={m.byCountry}
+          select={(location) => run(createSearchDraft({ ...filter, text: filter.role, locations: [location] }))}
+        />
       </div>
     </>
   );
 }
 
-function Salary({ s }: { s: SalaryStats | null }) {
-  if (!s) return <p className="callout">{t("noSample")}</p>;
+function Salary({ s, count, total }: { s: SalaryStats | null; count?: number; total: number }) {
+  if (!s) return (
+    <p className="callout">
+      {count !== undefined && tf("marketSalaryN", { count: num(count), total: num(total) }) + ". "}
+      <span>{t("noSample")}</span>
+    </p>
+  );
   const left = (n: number) => (100 * (n - s.p10)) / Math.max(s.p90 - s.p10, 1);
   return (
     <>
-      <section className="panel report-card grid gap-4">
+      <section className="panel report-card salary-report grid gap-4">
         <h3>
           {t("salaries")} · {t("perYearUsd")}
         </h3>
@@ -216,7 +258,7 @@ function Salary({ s }: { s: SalaryStats | null }) {
             [t("mean"), s.mean],
             [t("sample"), s.sampleSize],
           ].map(([k, v]) => (
-            <div key={k}>
+            <div key={k} data-median={k === t("median")}>
               <p className="stat-label">{k}</p>
               <div className="stat-value">{k === t("sample") ? num(Number(v)) : amount(Number(v))}</div>
             </div>
@@ -230,10 +272,23 @@ function Salary({ s }: { s: SalaryStats | null }) {
         <p className="muted">{t("salaryNormalizedHint")}</p>
       </section>
       <div className="report-grid">
-        <Ranking label={t("salarySources")} items={s.sources} />
+        <Ranking label={t("salarySources")} items={s.sources.map((source) => ({
+          ...source, key: formatSourceLabel(source.key),
+        }))} />
         <Ranking label={t("currency")} items={s.currencies} />
       </div>
     </>
+  );
+}
+
+function ShareCell({ value }: { value: number }) {
+  return (
+    <span className="share-cell">
+      <span aria-hidden>
+        <i style={{ width: value * 100 + "%" }} />
+      </span>
+      {pct(value)}
+    </span>
   );
 }
 
@@ -241,26 +296,27 @@ function Demand({ label, items }: { label: string; items: SkillDemand[] }) {
   return (
     <section className="panel report-card">
       <h3>{label}</h3>
-      <table className="table">
-        <thead>
-          <tr>
-            <th>{t("skills")}</th>
-            <th>{t("jobs")}</th>
-            <th>{t("share")}</th>
-            <th>{tf("postedWithinChip", { days: 30 })}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {items.map((item) => (
-            <tr key={item.skill}>
-              <td>{item.skill}</td>
-              <td>{num(item.count)}</td>
-              <td>{pct(item.share)}</td>
-              <td>{item.recentShare === null ? "—" : pct(item.recentShare)}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+      <DataTable
+        rows={items}
+        label={label}
+        rowKey={(s) => s.skill}
+        columns={[
+          { label: t("skills"), value: (s) => s.skill },
+          { label: t("jobs"), numeric: true, value: (s) => s.count, render: (s) => num(s.count) },
+          {
+            label: t("share"),
+            numeric: true,
+            value: (s) => s.share,
+            render: (s) => <ShareCell value={s.share} />,
+          },
+          {
+            label: tf("postedWithinChip", { days: 30 }),
+            numeric: true,
+            value: (s) => s.recentShare,
+            render: (s) => (s.recentShare === null ? "—" : pct(s.recentShare)),
+          },
+        ]}
+      />
       {!items.length && <p className="muted">{t("unknown")}</p>}
     </section>
   );
@@ -270,12 +326,34 @@ function Market({ tab, filter }: { tab: Tab; filter: MarketFilter }) {
   const query = useQuery({ queryKey: careerKeys.market(filter), queryFn: () => careerApi.marketOverview(filter) });
   const m = query.data;
   if (!m) return <ResourceState queries={[query]} />;
-  if (!m.total) return <EmptyState title={t("empty")}>{t("emptyHint")}</EmptyState>;
-  if (tab === "market") return <Overview m={m} filter={filter} />;
+  if (!m.total) {
+    const filtered = !!(filter.role || filter.postedWithinDays || filter.skills.length || filter.locations.length ||
+      filter.remoteModes.length || filter.seniorities.length);
+    return (
+      <EmptyState title={t(filtered ? "empty" : "marketNoJobs")} actions={<SourcesAction />}>
+        {t(filtered ? "emptyHint" : "marketNoJobsHint")}
+      </EmptyState>
+    );
+  }
+  const evidence = (
+    <Evidence
+      sample={m.evidence}
+      total={m.total}
+      generatedAt={m.generatedAt}
+      sources={m.sources.filter((source) => source.count > 0).map((source) => source.key)}
+    />
+  );
+  if (tab === "market") return (
+    <>
+      {evidence}
+      <Overview m={m} filter={filter} />
+    </>
+  );
   if (tab === "salaries")
     return (
       <>
-        <Salary s={m.salary} />
+        {evidence}
+        <Salary s={m.salary} count={m.withSalary} total={m.total} />
         <div className="report-grid">
           {(
             [
@@ -284,34 +362,45 @@ function Market({ tab, filter }: { tab: Tab; filter: MarketFilter }) {
             ] as const
           ).map(([key, items]) => (
             <section key={key} className="panel report-card">
-              <table className="table">
-                <thead>
-                  <tr>
-                    <th>{t(key)}</th>
-                    <th>{t("sample")}</th>
-                    <th>{t("median")}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {items.map((x) => (
-                    <tr key={x.key}>
-                      <td>{key === "seniority" ? (seniorityLabels[x.key as Seniority] ?? x.key) : x.key}</td>
-                      <td>{x.salary?.sampleSize ?? "—"}</td>
-                      <td>{x.salary ? usd(x.salary.median) : "—"}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <DataTable
+                rows={items}
+                label={t(key)}
+                rowKey={(x) => x.key}
+                columns={[
+                  {
+                    label: t(key),
+                    value: (x) => (key === "seniority" ? (seniorityLabels[x.key as Seniority] ?? x.key) : x.key),
+                  },
+                  {
+                    label: t("sample"),
+                    numeric: true,
+                    value: (x) => x.sampleSize ?? x.salary?.sampleSize ?? null,
+                    render: (x) => <SalarySample stats={x.salary} count={x.sampleSize} />,
+                  },
+                  {
+                    label: t("median"),
+                    numeric: true,
+                    value: (x) => x.salary?.median ?? null,
+                    render: (x) => (x.salary ? amount(x.salary.median) : "—"),
+                  },
+                ]}
+              />
             </section>
           ))}
         </div>
       </>
     );
   return (
-    <div className="report-grid items-start">
-      <Demand items={m.skills} label={t("hard_skills")} />
-      <Demand items={m.softSkills} label={t("matchSoftSkills")} />
-    </div>
+    <>
+      {evidence}
+      {m.recentJobs !== undefined && (
+        <p className="evidence-note">{tf("marketRecentScope", { count: num(m.recentJobs) })}</p>
+      )}
+      <div className="report-grid items-start">
+        <Demand items={m.skills} label={t("hard_skills")} />
+        <Demand items={m.softSkills} label={t("matchSoftSkills")} />
+      </div>
+    </>
   );
 }
 
@@ -324,6 +413,7 @@ function Gap({ skill: s }: { skill: GapSkill }) {
         {s.salaryPremium !== null && (
           <p className="setting-description">
             {t("salary_premium")} {pct(s.salaryPremium)} · n = {num(s.salarySample)}
+            {s.comparisonSample !== undefined && " / " + num(s.comparisonSample)}
           </p>
         )}
       </div>
@@ -354,11 +444,22 @@ function Personal({ plan }: { plan: boolean }) {
   const r = query.data;
   if (!r) return <ResourceState queries={[profile, query]} />;
   const g = r.gap;
+  if (!g.targetJobs && (plan || !r.roleFits.length)) return (
+    <EmptyState title={t("forYouEmpty")} actions={
+      <>
+        <Button onClick={() => setScreen("profile")}>{t("editProfile")}</Button>
+        <SourcesAction />
+      </>
+    }>
+      {t("forYouEmptyHint")} {t("marketNoJobsHint")}
+    </EmptyState>
+  );
+  const coverageAvailable = g.coverageSample !== 0 && g.targetJobs > 0;
+  const hasPremium = [...g.strengths, ...g.gaps].some((skill) => skill.salaryPremium !== null);
   return (
     <>
-      <div className="flex items-center gap-3">
+      <div className="personal-header flex flex-wrap items-center gap-3">
         <h2 className="section-title">{g.targetRoles.join(", ") || t("profile")}</h2>
-        <span className="muted">{formatDate(g.generatedAt)}</span>
         <Button className="ml-auto" onClick={() => setScreen("profile")}>
           {t("editProfile")}
         </Button>
@@ -366,14 +467,34 @@ function Personal({ plan }: { plan: boolean }) {
           {t("studioOutlook")} · Emmy
         </Button>
       </div>
+      {g.targetJobs > 0 && (
+        <Evidence sample={g.evidence} total={g.targetJobs} generatedAt={g.generatedAt} />
+      )}
+      {!g.targetJobs && r.roleFits.length > 0 && <ResultSources />}
       <div className="metrics">
-        <Metric icon={<BriefcaseBusiness />} label={t("totalJobs")} value={num(g.targetJobs)} />
-        <Metric icon={<Target />} label={t("coverage")} value={pct(g.coverageNow)} />
-        <Metric icon={<CheckCircle2 />} label={t("afterPlan")} value={pct(g.coverageAfterPlan)} />
+        <Metric icon={<BriefcaseBusiness />} label={t("jobs")} value={num(g.targetJobs)} />
+        <Metric icon={<Target />} label={t("coverage")} value={coverageAvailable ? pct(g.coverageNow) : "—"} />
+        <Metric
+          icon={<CheckCircle2 />}
+          label={t("afterPlan")}
+          value={coverageAvailable && g.plan.some((x) => x.phase === 1) ? pct(g.coverageAfterPlan) : "—"}
+          detail={t("marketPlanEstimate")}
+        />
       </div>
-      {!g.targetJobs && <EmptyState title={t("forYouEmpty")}>{t("forYouEmptyHint")}</EmptyState>}
+      {g.coverageSample !== undefined && (
+        <p className="evidence-note">{coverageAvailable
+          ? tf("marketCoverageScope", { count: num(g.coverageSample) })
+          : t("marketNoTech")}</p>
+      )}
       {plan ? (
         <>
+          <LearningPractice gap={g} />
+          {hasPremium && (
+            <div className="evidence-note flex items-center gap-2">
+              <span>{t("marketPremiumScope")} {t("salarySources")}:</span>
+              <SalarySample stats={r.salaryForTarget} count={g.salarySample} />
+            </div>
+          )}
           {[1, 2, 3].map((phase) => {
             const steps = g.plan.filter((x) => x.phase === phase);
             return steps.length ? (
@@ -382,7 +503,7 @@ function Personal({ plan }: { plan: boolean }) {
                   {t("phase")} {phase}
                 </h3>
                 {steps.map((x) => (
-                  <div key={x.skill.skill}>
+                  <div className="plan-step" key={x.skill.skill}>
                     <span className="badge">{t(x.reason as MessageKey) ?? x.reason}</span>
                     <Gap skill={x.skill} />
                   </div>
@@ -408,20 +529,45 @@ function Personal({ plan }: { plan: boolean }) {
         <>
           <section className="panel report-card">
             <h3>{t("roleFits")}</h3>
-            {r.roleFits.map((x) => (
-              <div key={x.title} className="setting-row">
-                <strong className="flex-1">{x.title}</strong>
-                {x.jobCount} · {pct(x.fitShare)} · {x.salary ? usd(x.salary.median) : "—"}
-              </div>
-            ))}
-            {!r.roleFits.length && <p>{t("forYouEmptyHint")}</p>}
+            <p className="evidence-note">{t("marketFitsScope")}</p>
+            {r.roleFits.length ? (
+              <DataTable
+                label={t("roleFits")}
+                rows={r.roleFits}
+                rowKey={(role) => role.title}
+                columns={[
+                  { label: t("jobTitle"), value: (role) => role.title },
+                  { label: t("jobs"), value: (role) => role.jobCount, numeric: true, render: (role) => num(role.jobCount) },
+                  {
+                    label: t("fitShare"),
+                    value: (role) => role.fitShare,
+                    numeric: true,
+                    render: (role) => <ShareCell value={role.fitShare} />,
+                  },
+                  {
+                    label: t("sample"),
+                    numeric: true,
+                    value: (role) => role.sampleSize ?? role.salary?.sampleSize ?? null,
+                    render: (role) => <SalarySample stats={role.salary} count={role.sampleSize} />,
+                  },
+                  {
+                    label: t("medianSalary"),
+                    value: (role) => role.salary?.median ?? null,
+                    numeric: true,
+                    render: (role) => role.salary ? amount(role.salary.median) : "—",
+                  },
+                ]}
+              />
+            ) : (
+              <p>{t("forYouEmptyHint")}</p>
+            )}
           </section>
           {r.expectedSalaryPercentile != null && (
             <div className="callout">
               {t("salaryPercentile")} {pct(r.expectedSalaryPercentile)}
             </div>
           )}
-          <Salary s={r.salaryForTarget} />
+          {g.targetJobs > 0 && <Salary s={r.salaryForTarget} count={g.salarySample} total={g.targetJobs} />}
         </>
       )}
     </>
@@ -432,8 +578,27 @@ export function InsightsScreen() {
   const [tab, setTab] = useState<Tab>("market");
   const [filter, apply] = useState(empty);
   const personal = tab === "plan" || tab === "report";
+  const previousTab = useRef(tab);
+  const report = useRef<HTMLDivElement>(null);
+
+  // Do not re-key the report or search controls: tab motion must not reset a
+  // draft, interrupt a request, or force a new subscription to the same data.
+  useLayoutEffect(() => {
+    const previous = previousTab.current;
+    previousTab.current = tab;
+    if (
+      previous === tab || !report.current?.animate ||
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+    ) return;
+    const x = tabs.indexOf(tab) > tabs.indexOf(previous) ? 15 : -15;
+    const motion = report.current.animate(
+      [{ opacity: .35, transform: `translateX(${x}px)` }, { opacity: 1, transform: "translateX(0)" }],
+      { duration: 305, easing: "cubic-bezier(.18,.8,.21,1)" },
+    );
+    return () => motion.cancel();
+  }, [tab]);
   return (
-    <section className="screen">
+    <section className="screen insights-screen">
       <header className="screen-header">
         <ChartNoAxesCombined size={18} />
         <h1 className="screen-title">{t("navInsights")}</h1>
@@ -446,14 +611,10 @@ export function InsightsScreen() {
       />
       <div className="screen-body screen-pad">
         <div className="screen-wide report-stack">
-          {personal ? (
-            <Personal plan={tab === "plan"} />
-          ) : (
-            <>
-              <Filters filter={filter} apply={apply} />
-              <Market tab={tab} filter={filter} />
-            </>
-          )}
+          {!personal && <Filters filter={filter} apply={apply} />}
+          <div className="report-content" ref={report}>
+            {personal ? <Personal plan={tab === "plan"} /> : <Market tab={tab} filter={filter} />}
+          </div>
         </div>
       </div>
     </section>

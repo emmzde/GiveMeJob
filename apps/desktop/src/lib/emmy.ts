@@ -270,6 +270,8 @@ const customApiRequestSchema = z.object({
   replaceKey: z.boolean(),
 }).strict();
 
+const customModelListSchema = z.array(z.string().trim().min(1).max(200)).max(500);
+
 function closedError(error: unknown): LlmError {
   const parsed = llmErrorSchema.safeParse(error);
   return parsed.success ? parsed.data : { code: "local" };
@@ -281,6 +283,7 @@ interface EmmyApi {
   clearProviderKey(provider: EmmyProvider): Promise<EmmyConfiguration>;
   setCustomApi(input: { baseUrl: string; model: string; key: string; replaceKey: boolean }): Promise<EmmyConfiguration>;
   clearCustomApi(): Promise<EmmyConfiguration>;
+  listCustomModels(): Promise<string[]>;
   listConversations(): Promise<EmmyConversationSummary[]>;
   createConversation(): Promise<EmmyConversation>;
   loadConversation(conversationId: string): Promise<EmmyConversation>;
@@ -341,6 +344,10 @@ export function createEmmyApi(adapter: TauriAdapter): EmmyApi {
     async clearCustomApi() {
       if (!adapter.isAvailable()) throw { code: "unavailable" } satisfies LlmError;
       return invokeValidated("emmy_clear_custom_api", emmyConfigurationSchema);
+    },
+    async listCustomModels() {
+      if (!adapter.isAvailable()) throw { code: "unavailable" } satisfies LlmError;
+      return invokeValidated("emmy_custom_models", customModelListSchema);
     },
     async listConversations() {
       if (!adapter.isAvailable()) return [];

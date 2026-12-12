@@ -367,6 +367,17 @@ fn emmy_set_custom_api(
 }
 
 #[tauri::command]
+async fn emmy_custom_models(
+    credentials_state: State<'_, CredentialManager>,
+) -> Result<Vec<String>, LlmError> {
+    let custom = emmy::credentials::CredentialSource::custom_api(credentials_state.inner())?
+        .ok_or(LlmError::InvalidRequest)?;
+    emmy::providers::HttpProviderTransport::new()?
+        .custom_models(&custom.base_url, custom.key.as_str())
+        .await
+}
+
+#[tauri::command]
 fn emmy_clear_custom_api(
     credentials_state: State<'_, CredentialManager>,
     router_state: State<'_, EmmyRouterState>,
@@ -512,6 +523,7 @@ pub fn run() {
             emmy_set_provider_key,
             emmy_clear_provider_key,
             emmy_set_custom_api,
+            emmy_custom_models,
             emmy_clear_custom_api,
             emmy_list_conversations,
             emmy_create_conversation,

@@ -34,11 +34,15 @@ GiveMeJob pulls postings from public job feeds into a local SQLite library, scor
 | ![Profile filled from an imported résumé next to an offline résumé review](docs/screenshots/profile.png) | ![Six public feeds with last batch size, confirmed jobs and next allowed refresh](docs/screenshots/sources.png) |
 | **Profile and résumé.** Import PDF, DOCX, TXT or Markdown, review what was extracted, run an offline résumé check. | **Sources and sync.** Per-feed status, partial-response handling and provider rate limits. Scheduled sync is off by default. |
 
+![Emmy answering a job search request with matching roles, salaries and follow-up suggestions, model picker in the composer](docs/screenshots/emmy.png)
+
+**Emmy.** Ask for remote senior backend roles and Emmy searches your local library, returns job cards and suggests follow-up questions. With a custom OpenAI-compatible endpoint, you can switch models below the message box without entering your key again. If the server does not provide a list at `/models`, enter the model ID in Settings.
+
 Also included: saved searches with an inbox for new matches, side-by-side comparison of up to four jobs, a learning plan built from skill gaps, Emmy Studio for résumé tailoring, cover letters and interview practice, English and Russian UI, light and dark themes, and `Ctrl+K` for search and commands.
 
 ## Install
 
-Download `GiveMeJob-2.0.0-windows-x64-setup.exe` or the portable ZIP from the [latest release](https://github.com/emmzde/GiveMeJob/releases/latest) and compare its hash with `SHA256SUMS.txt`.
+Download `GiveMeJob-2.0.1-windows-x64-setup.exe` or the portable ZIP from the [latest release](https://github.com/emmzde/GiveMeJob/releases/latest) and compare its hash with `SHA256SUMS.txt`.
 
 - Windows 10 or 11 x64 (tested on 11) with the WebView2 runtime. The installer fetches WebView2 if it is missing.
 - The installer is per-user and needs no admin rights. The portable ZIP must be extracted as a whole, `resources` folder included.
@@ -68,16 +72,16 @@ Feed adapters treat provider data defensively. A truncated page, a malformed tot
 
 ## Tests
 
-Results from 12 December 2026 on Windows 11 x64, version 2.0.0:
+Results for 2.0.1 on Windows 11 x64, 12 December 2026.
 
 | Suite | Result |
 | --- | --- |
-| Rust (`cargo test --all-targets --all-features`) | 270 passed, 0 failed, 18 opt-in tests skipped |
-| Frontend (Vitest) | 182 passed in 41 files |
+| Rust (`pnpm quality:rust`) | 273 passed, 0 failed, 18 opt-in tests skipped |
+| Frontend (Vitest) | 183 passed in 42 files |
 | Python tooling (pytest) | 35 passed |
 | Static checks | rustfmt, Clippy with `-D warnings`, `tsc`, ESLint with zero warnings, Ruff, mypy |
-| Live sync, all six feeds | 5,046 jobs in an empty profile, no source errors |
-| Packaged app | `--check-installation` self-test passed for the installer payload and the portable build |
+| Live sync, all six feeds (2.0.0) | 5,046 jobs in an empty profile, no source errors |
+| Packaged app | See the [release notes](https://github.com/emmzde/GiveMeJob/releases/tag/v2.0.1) for Windows installation and portable checks |
 
 The skipped Rust tests hit live APIs, the Windows credential store or a historical catalog, and run only when explicitly enabled. `pnpm quality` runs the whole offline gate.
 

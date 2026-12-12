@@ -33,7 +33,8 @@ pub(crate) async fn run_turn<F>(
 where
     F: Fn(EmmyStateEvent) + Send + Sync,
 {
-    run_turn_with_budget(request, catalog, user, router, MAX_TURN_DURATION, emit).await
+    let budget = router.turn_budget(MAX_TURN_DURATION);
+    run_turn_with_budget(request, catalog, user, router, budget, emit).await
 }
 
 async fn run_turn_with_budget<F>(

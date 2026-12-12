@@ -21,6 +21,21 @@
 .emmy-header > .btn:not(:first-of-type) { width: var(--control-h); flex: none; }
 .emmy-header > .btn:last-of-type { color: var(--text-secondary); }
 .emmy-brand { white-space: nowrap; font-size: var(--type-body); font-weight: 640; letter-spacing: -.025em; }
+.emmy-model-picker { position: relative; flex: 0 1 auto; min-width: 0; max-width: 260px; margin-left: -6px; }
+.emmy-model-picker select {
+  field-sizing: content; max-width: 100%; height: calc(var(--control-h) - 4px); padding: 0 22px 0 8px; appearance: none;
+  border: 1px solid transparent; border-radius: var(--r-2); background: transparent;
+  color: var(--text-secondary); font: inherit; font-size: 12px; text-overflow: ellipsis; cursor: pointer;
+}
+.emmy-model-picker::after {
+  content: ""; position: absolute; right: 9px; top: 50%; width: 5px; height: 5px; pointer-events: none;
+  border-right: 1.5px solid var(--text-tertiary); border-bottom: 1.5px solid var(--text-tertiary);
+  transform: translateY(-70%) rotate(45deg);
+}
+.emmy-model-picker select:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.emmy-model-picker select:focus-visible { outline: 2px solid var(--focus, var(--accent)); outline-offset: 1px; }
+.emmy-model-picker select:disabled { opacity: .55; cursor: default; }
+.emmy-model-picker option { background: var(--surface); color: var(--text); }
 .emmy-history-popover { max-width: 424px; top: calc(100% - 5px); animation: pop-in var(--dur-2) var(--ease-enter); }
 .emmy-history-label { padding: 12px 15px; color: var(--text-secondary); font-size: var(--type-meta); }
 .emmy-history-search {

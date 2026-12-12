@@ -22,7 +22,7 @@ $data = Join-Path $env:LOCALAPPDATA 'GiveMeJob!\data'
 if ((Test-Path -LiteralPath $data) -or (Test-Path -LiteralPath $directory)) {
     throw 'A new hosted machine and an empty profile are required.'
 }
-$python = (Get-Command python.exe -CommandType Application).Source
+$python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
 # The actual app must work without Rust/Node or data from the checkout.
 $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
 $install = Start-Process -FilePath $setup.FullName -ArgumentList '/S',"/D=$directory" -WindowStyle Hidden -PassThru -Wait

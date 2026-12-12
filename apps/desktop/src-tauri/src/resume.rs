@@ -168,13 +168,13 @@ fn plain_text(bytes: &[u8]) -> Result<String, IpcError> {
     // mislabeled binary file into a résumé full of replacement characters.
     if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
         let little = bytes[0] == 0xff;
-        let units = bytes[2..].chunks_exact(2);
-        if !units.remainder().is_empty() {
+        let (pairs, rest) = bytes[2..].as_chunks::<2>();
+        if !rest.is_empty() {
             return Err(IpcError::InvalidQuery);
         }
-        let units = units
-            .map(|pair| {
-                let unit = [pair[0], pair[1]];
+        let units = pairs
+            .iter()
+            .map(|&unit| {
                 if little {
                     u16::from_le_bytes(unit)
                 } else {

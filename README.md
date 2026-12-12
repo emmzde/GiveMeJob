@@ -34,6 +34,10 @@ GiveMeJob pulls postings from public job feeds into a local SQLite library, scor
 | ![Profile filled from an imported résumé next to an offline résumé review](docs/screenshots/profile.png) | ![Six public feeds with last batch size, confirmed jobs and next allowed refresh](docs/screenshots/sources.png) |
 | **Profile and résumé.** Import PDF, DOCX, TXT or Markdown, review what was extracted, run an offline résumé check. | **Sources and sync.** Per-feed status, partial-response handling and provider rate limits. Scheduled sync is off by default. |
 
+![Emmy answering a job search request with matching roles, salaries and follow-up suggestions, model picker in the composer](docs/screenshots/emmy.png)
+
+**Emmy.** Ask in plain language: Emmy runs the local search and match tools, then answers with job cards and next steps. With your own OpenAI-compatible endpoint you pick the model right in the composer; the list comes from the endpoint's `/models`.
+
 Also included: saved searches with an inbox for new matches, side-by-side comparison of up to four jobs, a learning plan built from skill gaps, Emmy Studio for résumé tailoring, cover letters and interview practice, English and Russian UI, light and dark themes, and `Ctrl+K` for search and commands.
 
 ## Install

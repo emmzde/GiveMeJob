@@ -13,6 +13,8 @@ const CEREBRAS_ENDPOINT: &str = "https://api.cerebras.ai/v1/chat/completions";
 const ANTHROPIC_ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 const ANTHROPIC_VERSION: &str = "2026-10-21";
 const MAX_PROVIDER_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_MODEL_LIST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LISTED_MODELS: usize = 500;
 
 #[cfg(test)]
 #[path = "provider_loopback.rs"]
@@ -554,6 +556,64 @@ fn custom_chat_endpoint(base_url: &str) -> Result<reqwest::Url, LlmError> {
     Ok(url)
 }
 
+impl HttpProviderTransport {
+    /// Lists model ids from `<base>/models` of an OpenAI-compatible endpoint.
+    pub(crate) async fn custom_models(
+        &self,
+        base_url: &str,
+        api_key: &str,
+    ) -> Result<Vec<String>, LlmError> {
+        let mut url = super::contracts::custom_endpoint(base_url)?;
+        let base_path = url.path().trim_end_matches('/');
+        let base_path = base_path
+            .strip_suffix("/chat/completions")
+            .unwrap_or(base_path)
+            .to_owned();
+        url.set_path(&format!("{base_path}/models"));
+        let mut builder = self
+            .client
+            .get(url)
+            .timeout(std::time::Duration::from_secs(15));
+        if !api_key.is_empty() {
+            builder = builder.bearer_auth(api_key);
+        }
+        let mut response = builder.send().await.map_err(map_reqwest_error)?;
+        if let Some(error) = status_error(response.status(), None) {
+            return Err(error);
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(map_reqwest_error)? {
+            if chunk.len() > MAX_MODEL_LIST_BYTES.saturating_sub(body.len()) {
+                return Err(LlmError::Schema);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        parse_model_list(&body)
+    }
+}
+
+fn parse_model_list(body: &[u8]) -> Result<Vec<String>, LlmError> {
+    #[derive(Deserialize)]
+    struct Entry {
+        id: String,
+    }
+    #[derive(Deserialize)]
+    struct List {
+        data: Vec<Entry>,
+    }
+    let list = serde_json::from_slice::<List>(body).map_err(|_| LlmError::Schema)?;
+    let mut ids = list
+        .data
+        .into_iter()
+        .map(|entry| entry.id.trim().to_owned())
+        .filter(|id| (1..=200).contains(&id.chars().count()) && !id.chars().any(char::is_control))
+        .collect::<Vec<_>>();
+    ids.sort();
+    ids.dedup();
+    ids.truncate(MAX_LISTED_MODELS);
+    Ok(ids)
+}
+
 impl ProviderTransport for HttpProviderTransport {
     fn complete<'a>(
         &'a self,
@@ -938,6 +998,17 @@ mod tests {
             Some(LlmError::Transport)
         );
         assert_eq!(status_error(StatusCode::OK, None), None);
+    }
+
+    #[test]
+    fn model_list_keeps_valid_unique_ids_only() {
+        use super::parse_model_list;
+        let body = br#"{"object":"list","data":[{"id":"qwen4-35b","pricing":{}},{"id":"deepseek-v4.1-flash-fast"},{"id":" "},{"id":"qwen4-35b"},{"id":"bad\nid"}]}"#;
+        assert_eq!(
+            parse_model_list(body).unwrap(),
+            vec!["deepseek-v4.1-flash-fast", "qwen4-35b"]
+        );
+        assert_eq!(parse_model_list(b"[]"), Err(LlmError::Schema));
     }
 
     #[test]

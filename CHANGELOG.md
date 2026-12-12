@@ -4,7 +4,16 @@ Notable changes to GiveMeJob. Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Model picker in the Emmy composer for a custom OpenAI-compatible endpoint.
+  The list is read from the endpoint's `/models`; switching keeps the stored key.
+
 ### Fixed
+
+- Chat turns on a custom endpoint timed out after 15 seconds even when the
+  model was still answering. A custom connection now gets 45 seconds per
+  request and 90 seconds per turn; built-in providers keep the old limits.
 
 - Emmy reported a wrong model id on a custom endpoint as a connection error.
   HTTP 404 from a provider now asks you to check the model and key in settings.

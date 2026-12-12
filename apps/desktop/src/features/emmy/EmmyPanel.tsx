@@ -22,6 +22,7 @@ import { Button } from "@/components/ui/button";
 import { EmmyMascot } from "@/features/emmy/EmmyMascot";
 import { EmmyTimeline } from "@/features/emmy/EmmyTimeline";
 import { canReplayConversation } from "@/features/emmy/sourcePolicy";
+import { EmmyModelPicker } from "@/features/emmy/EmmyModelPicker";
 import { emmyConversationQueryKey, emmyConversationsQueryKey, useEmmyConfiguration } from "@/features/emmy/hooks";
 
 import { emmyApi } from "@/lib/emmy";
@@ -42,6 +43,7 @@ type Drafts = { activeId: string | null; values: Record<string, string> };
 
 export function EmmyPanel({ onClose }: { onClose(): void }) {
   const configuration = useEmmyConfiguration();
+  const customModel = Boolean(configuration.data?.customApi?.baseUrl);
   const queryClient = useQueryClient();
   const setScreen = useAppUiStore((state) => state.setScreen);
   const selectJob = useAppUiStore((state) => state.selectJob);
@@ -478,9 +480,13 @@ export function EmmyPanel({ onClose }: { onClose(): void }) {
               value={draft}
             />
             <div className="composer-controls">
-              <span className="composer-hint">
-                {draft.length >= 3_500 ? draft.length + " / 4 000" : busy ? t("emmyWorking") : available ? t("composerHint") : t("aiOffline")}
-              </span>
+              {available && customModel && !busy && draft.length < 3_500 ? (
+                <EmmyModelPicker disabled={confirmationPending !== null} />
+              ) : (
+                <span className="composer-hint">
+                  {draft.length >= 3_500 ? draft.length + " / 4 000" : busy ? t("emmyWorking") : available ? t("composerHint") : t("aiOffline")}
+                </span>
+              )}
               <button
                 aria-label={busy ? t("emmyWorking") : t("emmySend")}
                 className="emmy-send-button group grid size-8 shrink-0 place-items-center rounded-[var(--r-2)] border border-[var(--text)] bg-[var(--text)] text-[var(--bg)] transition-[transform,opacity,background-color,border-color,box-shadow] duration-300 ease-[var(--ease)] active:scale-[0.96] hover:opacity-90 disabled:border-[var(--line)] disabled:bg-[var(--surface-3)] disabled:text-[var(--text-disabled)] disabled:active:scale-100"

@@ -618,7 +618,11 @@ fn status_error(status: StatusCode, retry_after_seconds: Option<u64>) -> Option<
             retry_after_seconds,
         },
         StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => LlmError::Timeout,
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => LlmError::Unavailable,
+        // 404 almost always means a wrong model id or base path, not a network
+        // fault. Report it as a configuration problem instead of "transport".
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => {
+            LlmError::Unavailable
+        }
         StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => LlmError::Schema,
         _ => LlmError::Transport,
     })
@@ -924,6 +928,14 @@ mod tests {
         assert_eq!(
             status_error(StatusCode::GATEWAY_TIMEOUT, None),
             Some(LlmError::Timeout)
+        );
+        assert_eq!(
+            status_error(StatusCode::NOT_FOUND, None),
+            Some(LlmError::Unavailable)
+        );
+        assert_eq!(
+            status_error(StatusCode::INTERNAL_SERVER_ERROR, None),
+            Some(LlmError::Transport)
         );
         assert_eq!(status_error(StatusCode::OK, None), None);
     }

@@ -2,6 +2,13 @@
 
 Notable changes to GiveMeJob. Versions follow [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Emmy reported a wrong model id on a custom endpoint as a connection error.
+  HTTP 404 from a provider now asks you to check the model and key in settings.
+
 ## [2.0.0] - 2026-12-12
 
 GiveMeJob 2.0 turns the offline catalog viewer into a career workspace. The

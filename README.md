@@ -1,61 +1,124 @@
 <p align="right"><strong>English</strong> · <a href="README.ru.md">Русский</a></p>
 
-# GiveMeJob! 2.0
+<p align="center">
+  <img src="apps/desktop/public/brand/mark-160.png" width="80" height="80" alt="">
+</p>
 
-Search jobs on Windows, check how a role fits your résumé, and track each application through interviews and offers. Search, matching, reports and the application board work offline.
+<h1 align="center">GiveMeJob</h1>
 
-![Market overview with weekly postings and salary coverage](docs/screenshots/v2/market.png)
+<p align="center">
+  Local-first job discovery and career workspace for Windows.<br>
+  <a href="https://github.com/emmzde/GiveMeJob/releases/latest"><strong>Download for Windows</strong></a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="#build-from-source">Build from source</a>
+</p>
 
-[Watch the 25-second desktop tour](docs/screenshots/v2/tour.mp4) · [Windows releases](https://github.com/emmzde/GiveMeJob/releases) · [Build and test notes](docs/V2_VERIFICATION.md)
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/search-light.png">
+  <img src="docs/screenshots/search-dark.png" alt="Job search with a selected backend role, its salary, work mode and a 75% profile match broken down by skill">
+</picture>
 
-## From search to interview
+GiveMeJob pulls postings from public job feeds into a local SQLite library, scores each one against your résumé and tracks every application from the first save to an offer. Search, matching, reports and the board work offline. Nothing leaves your PC unless you sync a feed or ask the optional AI assistant for help.
 
-1. **Find an opening.** Filter by company, skill, location, pay, work mode, seniority, employment type, posting date and source. Save a search to receive new matches in your inbox after a sync.
-2. **Check fit.** Import a PDF, DOCX, TXT or Markdown résumé. Review the extracted roles, dates, education and skills before copying them into your profile. Compare up to four jobs and inspect each score, missing skills and eligibility constraints.
-3. **Track progress.** Drag applications between stages, add notes, set reminders and export interviews to an iCalendar file. The statistics tab shows response rates, median response time and results by source.
-4. **Plan your next step.** Explore weekly posting volumes, salary percentiles, sample sizes and the skills requested for your target roles. The learning plan estimates how many jobs would match at least 60% of their listed skills after the first phase.
+- **One library, six feeds.** Remote roles from Jobicy, Himalayas, Remote OK and Remotive, plus Platsbanken (Sweden) and Работа России (Russia). Add Greenhouse, Lever or Ashby boards for specific employers.
+- **Explainable matching.** Every score shows which skills matched, which are missing and which constraints apply. Not enough data means no score, not 0%.
+- **Your data stays yours.** Profile, résumés, notes and history live in a local database. Backups and exports are plain files you control.
+- **Bring your own AI, or none.** Emmy works with your own Groq, Gemini, OpenRouter, Cerebras, Anthropic or OpenAI-compatible key. The app is fully usable without it.
 
-| Search and match details | Application board |
+## Features
+
+| | |
 | --- | --- |
-| ![Local search and match factors](docs/screenshots/v2/search.png) | ![Five stages with reminders and interviews](docs/screenshots/v2/board.png) |
-| **Résumé and offline review** | **Personal learning plan** |
-| ![Imported skills, roles and dates from a sample document](docs/screenshots/v2/resume.png) | ![Gaps and salary comparisons by skill](docs/screenshots/v2/plan.png) |
-| **Emmy Studio** | **Sources and sync** |
-| ![Résumé review from a configured provider](docs/screenshots/v2/studio.png) | ![Source selection and sync history](docs/screenshots/v2/sources.png) |
+| ![Application board with five stages, interview dates and reminders](docs/screenshots/board.png) | ![Salary percentiles, sample size, sources and currencies](docs/screenshots/insights.png) |
+| **Applications.** Board and table with Saved, Applied, Interview, Offer and Rejected. Notes, history, reminders, interviews and `.ics` export. | **Insights.** Posting volume, salary percentiles with sample size and currency, breakdowns by role, region and source. |
+| ![Profile filled from an imported résumé next to an offline résumé review](docs/screenshots/profile.png) | ![Six public feeds with last batch size, confirmed jobs and next allowed refresh](docs/screenshots/sources.png) |
+| **Profile and résumé.** Import PDF, DOCX, TXT or Markdown, review what was extracted, run an offline résumé check. | **Sources and sync.** Per-feed status, partial-response handling and provider rate limits. Scheduled sync is off by default. |
 
-The screenshots show the Windows app with a local test profile, sample applications and a real catalog. The interface supports English, Russian and [light mode](docs/screenshots/v2/light.png).
+Also included: saved searches with an inbox for new matches, side-by-side comparison of up to four jobs, a learning plan built from skill gaps, Emmy Studio for résumé tailoring, cover letters and interview practice, English and Russian UI, light and dark themes, and `Ctrl+K` for search and commands.
 
-## First launch and privacy
+## Install
 
-The bundled July 2026 snapshot contains 78,719 listings. The initial library hides duplicates and labels older jobs that may have expired. A sync can reduce the visible count as boards remove listings. For example, Himalayas jobs close after 60 days without confirmation. Select **Freshness → All jobs** to include closed listings.
+Download `GiveMeJob-2.0.0-windows-x64-setup.exe` or the portable ZIP from the [latest release](https://github.com/emmzde/GiveMeJob/releases/latest) and compare its hash with `SHA256SUMS.txt`.
 
-Automatic job sync and GitHub release checks are separate opt-ins. Manual sync contacts enabled boards and refreshes exchange rates. Supported sources include Greenhouse, Lever, Ashby, Himalayas, Arbeitnow, Remote OK and Jobicy. Add a company board in **Settings → Sources & sync**. Keep the app open to receive reminders and run scheduled syncs.
+- Windows 10 or 11 x64 (tested on 11) with the WebView2 runtime. The installer fetches WebView2 if it is missing.
+- The installer is per-user and needs no admin rights. The portable ZIP must be extracted as a whole, `resources` folder included.
+- Both use `%LOCALAPPDATA%\GiveMeJob!\data`. Upgrading from 1.x backs up the old database first and moves your shortlist to **Saved**.
+- A new library is empty. Open **Settings → Sources & sync**, pick feeds and press **Sync now**. A full first sync of all six feeds takes about a minute.
 
-Emmy is optional. Configure Groq, Gemini, OpenRouter, Cerebras, Anthropic or a compatible custom endpoint under **Settings → Emmy AI**. Windows Credential Manager stores personal keys. AI tasks send the necessary inputs to configured providers, which may include the résumé text, profile, job description and your messages. The router can try another configured provider if a request fails. Check generated text and any unsupported claims before using it.
+The binaries are not code-signed yet, so SmartScreen will warn on first launch.
 
-**Settings → Data** creates and restores local `.gmjbackup` files. Automatic backups retain the seven most recent copies. JSON exports include résumé text and saved documents. CSV exports list applications. Keep these files private. On upgrade from v1, the app backs up the old user database and moves the shortlist to **Saved**.
+## How it works
 
-## Windows installation
-
-Use the NSIS installer or unpack the entire portable ZIP from the [releases page](https://github.com/emmzde/GiveMeJob/releases). Check the version and SHA-256 against the published checksums. The portable executable needs the adjacent `resources` folder. Both formats use `%LOCALAPPDATA%\GiveMeJob!\data`. This branch targets 2.0.0, which may be newer than the published release. Local builds are unsigned.
-
-Press **Ctrl+K** for search and commands, **Ctrl+1…8** for sections, **Ctrl+,** for settings, **Ctrl+E** for Emmy or **?** for the shortcut list.
-
-## Development
-
-Use Windows with WebView2, the Visual Studio C++ build tools, stable Rust, Node.js 24+, pnpm 11.9 and Python 3.13 with uv. React and TypeScript call a Tauri 2 core that owns SQLite, FTS5 search, sync and local persistence. PostgreSQL is only used to create new catalog snapshots.
-
-```powershell
-corepack enable
-pnpm install --frozen-lockfile
-uv sync --locked --all-groups
+```
+apps/desktop/src         React 19, TypeScript, TanStack Query, Zustand, Tailwind CSS 4
+apps/desktop/src-tauri   Rust, Tauri 2
+  sync/                  feed adapters, rate limits, retries, partial-response rules
+  library/               SQLite job library with FTS5 search, dedup, freshness lifecycle
+  search/                query builder, facets, cursors, role and skill aliases
+  match_score.rs         profile-to-job scoring with per-factor evidence
+  resume.rs              PDF, DOCX and text parsing
+  emmy/                  AI provider router, credentials, source policy, Studio tasks
+  user.rs, backup.rs     user database, schema migrations, backup and restore
+tools/, tests/           Python catalog tooling and contract tests
 ```
 
-[Restore the offline catalog](CONTRIBUTING.md#restore-the-offline-catalog) before running the app. For an isolated development profile, follow [the verification guide](docs/V2_VERIFICATION.md).
+The UI never touches the network or the database directly. It calls typed Tauri commands whose responses are validated with Zod. There are two SQLite files: `library.sqlite` holds jobs and can be rebuilt from feeds at any time, `user.sqlite` holds everything personal. API keys go to Windows Credential Manager and never touch either file. Emmy only sends a job's text to an AI provider when the source's terms allow it.
+
+Feed adapters treat provider data defensively. A truncated page, a malformed total or an HTTP 429 never mass-closes jobs. Each source keeps its own cooldown, from 15 minutes for Platsbanken to 6 hours for Remotive and Работа России. Details are in [docs/job-sources.md](docs/job-sources.md).
+
+## Tests
+
+Results from 12 December 2026 on Windows 11 x64, version 2.0.0:
+
+| Suite | Result |
+| --- | --- |
+| Rust (`cargo test --all-targets --all-features`) | 270 passed, 0 failed, 18 opt-in tests skipped |
+| Frontend (Vitest) | 182 passed in 41 files |
+| Python tooling (pytest) | 35 passed |
+| Static checks | rustfmt, Clippy with `-D warnings`, `tsc`, ESLint with zero warnings, Ruff, mypy |
+| Live sync, all six feeds | 5,046 jobs in an empty profile, no source errors |
+| Packaged app | `--check-installation` self-test passed for the installer payload and the portable build |
+
+The skipped Rust tests hit live APIs, the Windows credential store or a historical catalog, and run only when explicitly enabled. `pnpm quality` runs the whole offline gate.
+
+## Build from source
+
+Requirements: Windows x64, WebView2, Visual Studio C++ Build Tools with the Windows SDK, stable Rust (MSVC), Node.js 24+, pnpm 11.9, Python 3.13 and [uv](https://docs.astral.sh/uv/).
 
 ```powershell
-pnpm desktop:dev
+pnpm install --frozen-lockfile
+uv sync --locked --all-groups
 pnpm quality
 ```
 
-See [Contributing](CONTRIBUTING.md), [release instructions](docs/RELEASING.md) and the [MIT license](LICENSE).
+Run the app against a throwaway profile:
+
+```powershell
+$dir = Join-Path $env:TEMP "gmj-dev-$([guid]::NewGuid())"
+New-Item -ItemType Directory $dir | Out-Null
+$env:GIVEMEJOB_USER_DATA_PATH = Join-Path $dir 'user.sqlite'
+$env:GIVEMEJOB_DEV_LIBRARY_DIR = $dir
+pnpm desktop:dev
+```
+
+Build the installer and portable ZIP (needs PowerShell 7 and 7-Zip):
+
+```powershell
+pnpm desktop:package:windows
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/RELEASING.md](docs/RELEASING.md).
+
+## Known limitations
+
+- Windows only. The core is portable Rust, but packaging, notifications and credential storage are Windows-specific for now.
+- Unsigned binaries. Expect a SmartScreen prompt until code signing is set up.
+- Feeds are samples, not full markets. Remote OK returns about 100 jobs per request, Remotive a few dozen, Работа России only recent changes.
+- Scheduled sync and reminders run only while the app is open. There is no background service.
+- Scanned PDFs need a text layer. There is no OCR.
+- Emmy's live provider calls are covered by local transport tests, not by automated runs against real accounts. Model availability and quotas depend on your provider.
+- Insights describe your local library, not the labour market. A fresh library is skewed toward recent postings.
+
+## License
+
+[MIT](LICENSE). Job postings belong to their publishers. Keep source attribution when you share them.

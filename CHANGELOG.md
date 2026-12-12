@@ -1,46 +1,65 @@
 # Changelog
 
-All notable changes to GiveMeJob! are documented in this file.
+Notable changes to GiveMeJob. Versions follow [SemVer](https://semver.org/).
 
 ## [2.0.0] - 2026-12-12
 
-See the [desktop tour](docs/screenshots/v2/tour.mp4) and
-[verification notes](docs/V2_VERIFICATION.md) for this build.
+GiveMeJob 2.0 turns the offline catalog viewer into a career workspace. The
+bundled July 2026 snapshot is gone: the app now builds a local library from
+job feeds you choose and keeps everything else on your PC.
 
 ### Added
 
-- English and Russian onboarding, separate network permissions, a command palette,
-  keyboard shortcuts, light and dark themes, and seven settings sections.
-- A searchable application board with keyboard and drag-and-drop controls,
-  a calendar, interactive reporting and local document history.
-
-- Live job library built from the frozen catalog on first launch, with de-duplication,
-  `active` / `stale` / `closed` lifecycle and per-posting freshness data.
-- Opt-in background sync from public job APIs (Himalayas, Greenhouse, Lever, Ashby,
-  Arbeitnow, Remote OK, Jobicy), user-added company boards and daily ECB exchange rates.
-- Saved searches with new-match alerts and Windows notifications.
-- Application tracking: stages, history, notes, reminders, interviews with .ics export,
-  and job-search statistics.
-- Resume import from PDF, DOCX and text with skills, experience and education extraction.
-- Match v2 with hard/soft skills, constraints and confidence; skill gap analysis with a
-  learning plan; market, salary and career reports; recommendations; job comparison.
-- Emmy Studio tasks: resume review, tailoring that flags unsupported claims, cover letters,
-  interview practice with feedback and career outlook. Anthropic provider support.
-- Backups (`.gmjbackup`), restore, automatic daily backups, JSON and CSV export.
-- Update check against GitHub releases (opt-in, no automatic install).
+- Six public job feeds: Jobicy, Himalayas, Remote OK, Remotive, Platsbanken
+  and Работа России. Greenhouse, Lever and Ashby boards can be added one
+  employer at a time.
+- Per-source sync status: last attempt, last success, received and active
+  counts, partial responses and the next allowed refresh. Optional scheduled
+  sync runs while the app is open and respects provider limits.
+- Saved searches with an inbox for new matches and optional Windows
+  notifications.
+- Application board and table with five stages, notes, history, reminders,
+  interviews, `.ics` export and response statistics.
+- Résumé import from text-based PDF, DOCX, TXT and Markdown. Compare up to
+  four jobs, inspect each match factor and build a learning plan from the
+  skills a target role asks for.
+- Insights: posting volume by week, salary samples with currency and sample
+  size, breakdowns by role, region and source.
+- Emmy Studio: résumé review, tailoring that flags unsupported claims, cover
+  letters, interview practice and a career outlook. Anthropic joins Groq,
+  Gemini, OpenRouter, Cerebras and OpenAI-compatible endpoints.
+- `.gmjbackup` backups with restore, daily automatic backups, JSON and CSV
+  export, and an opt-in check for new stable releases.
+- English and Russian onboarding, command palette (`Ctrl+K`), keyboard
+  navigation, light and dark themes, reduced-motion support.
+- `--check-installation` self-test for the packaged executable.
 
 ### Changed
 
-- User data schema v2 with an automatic migration from v1 and a backup taken first.
-- New design tokens (graphite surfaces, one accent, Emmy amber) replace the v1 OLED theme.
+- New installs start with an empty library and Jobicy preselected. No job
+  archive, employer list or shared AI key ships with the installer, which
+  drops from about 350 MB to 14 MB.
+- Posting, import and verification times are tracked separately. A job
+  missing from a partial response is no longer treated as closed.
+- User data moves to schema v2. The migration backs up the v1 database first
+  and keeps the profile and shortlist, which become cards in **Saved**.
+- Emmy only sends job text to an AI provider for sources whose terms allow it
+  (Jobicy and Platsbanken).
 
 ### Fixed
 
-- Archived applications appear in the archive, and changing language updates salary formatting.
-- Weekly market charts use publication dates, including on an offline snapshot.
-- Source counts are grouped in one database pass. Batch changes use one transaction.
-- Studio tries alternative configured providers before retrying the same service.
-- Restoring a backup refreshes workspace data and respects the saved onboarding state.
+- Работа России sync no longer fails when a time window has no changes. The API
+  returns `"results":{}` for empty windows, which was treated as a broken response.
+- Missing evidence no longer shows up as a measured 0% match.
+- Restore refuses a newer, unsupported schema and keeps earlier
+  pre-restore copies instead of overwriting them.
+- Truncated or filtered AI responses are rejected instead of shown as
+  finished drafts.
+- Deduplication no longer merges postings for different locations or roles.
+- Archived applications stay reachable, weekly charts use publication dates
+  and salary formatting follows the UI language.
+- Tailwind only scans frontend sources, so the CSS build no longer depends on
+  unrelated files in the checkout.
 
 ## [1.1.0] - 2026-11-26
 
@@ -80,5 +99,6 @@ See the [desktop tour](docs/screenshots/v2/tour.mp4) and
 - Windows binaries are not code-signed and may trigger SmartScreen.
 - The bundled catalog is a frozen snapshot and does not update in-app yet.
 
+[2.0.0]: https://github.com/emmzde/GiveMeJob/releases/tag/v2.0.0
 [1.1.0]: https://github.com/emmzde/GiveMeJob/releases/tag/v1.1.0
 [1.0.0]: https://github.com/emmzde/GiveMeJob/releases/tag/v1.0.0

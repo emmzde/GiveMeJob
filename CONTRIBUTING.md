@@ -13,10 +13,10 @@ uv sync --locked --all-groups
 pnpm quality
 ```
 
-Run `pnpm desktop:dev` for local UI work. To search the frozen catalog in the
-development build, follow [Restore the offline catalog](#restore-the-offline-catalog).
-Catalog-export work requires a development PostgreSQL database configured
-through an untracked `.env` file.
+For local work, launch with [isolated debug databases](README.md#build-from-source).
+A fresh library is valid and needs no PostgreSQL or archive. Only historical
+catalog-export tasks need a developer PostgreSQL database in an untracked
+`.env`. Never mix personal credentials with test profiles.
 
 ## Clean generated files
 
@@ -37,11 +37,11 @@ staged in `apps/desktop/src-tauri/resources/` until you need them again.
 
 ## Restore the offline catalog
 
-Use the retained archive in `.artifacts/catalog/`. On a fresh checkout, copy
-`resources/catalog-v1.sqlite.zst` from a matching Windows portable release into
-`.artifacts/catalog/`. From the repository root, run these commands when the
-unpacked database is missing. They verify the archive and the unpacked database
-against `config/catalog-manifest.json`.
+This section is optional and only for historical performance tests. Use an
+authorized retained archive in `.artifacts/catalog/`. Current installers and
+portable builds do not include it. If the unpacked database is missing, the
+following commands verify both inputs against `config/catalog-manifest.json`.
+Do not redistribute the archive or substitute live rows for this fixed corpus.
 
 ```powershell
 $directory = '.artifacts/catalog'
@@ -68,8 +68,10 @@ if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $temporary -ErrorAction S
 Move-Item -LiteralPath $temporary -Destination $catalog -ErrorAction Stop
 ```
 
-For local Windows packaging, copy the verified archive into
-`apps/desktop/src-tauri/resources/` before running `pnpm desktop:build`.
+To use this database only in a debug run, set
+`$env:GIVEMEJOB_CATALOG_PATH = (Resolve-Path -LiteralPath $catalog).Path`.
+Use a fresh, isolated profile. Never stage the snapshot in public builds.
+See [release requirements](docs/RELEASING.md) for packaging.
 
 ## Pull requests
 

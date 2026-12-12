@@ -2,24 +2,25 @@
 
 Notable changes to GiveMeJob. Versions follow [SemVer](https://semver.org/).
 
-## [Unreleased]
+## [2.0.1] - 2026-12-12
 
 ### Added
 
-- Model picker in the Emmy composer for a custom OpenAI-compatible endpoint.
-  The list is read from the endpoint's `/models`; switching keeps the stored key.
+- Switch models in the Emmy chat box when you use a custom OpenAI-compatible
+  endpoint. Emmy reads the list from `/models` and keeps your saved key.
+  If the server does not list models, you can still enter one in Settings.
 
 ### Fixed
 
-- Chat turns on a custom endpoint timed out after 15 seconds even when the
-  model was still answering. A custom connection now gets 45 seconds per
-  request and 90 seconds per turn; built-in providers keep the old limits.
-
-- Emmy reported a wrong model id on a custom endpoint as a connection error.
-  HTTP 404 from a provider now asks you to check the model and key in settings.
-- Emmy dropped valid replies when a model set the mascot to a transient state
-  such as `listening` while asking a clarifying question. The state is now
-  settled to `idle` and the reply is shown.
+- Searches that require several model calls could time out after 15 seconds.
+  A custom endpoint now gets up to 45 seconds per request and 90 seconds
+  for the whole turn. Built-in providers keep their existing limits.
+- When a provider returns HTTP 404, Emmy now suggests checking the model,
+  key and quota in Settings.
+- Emmy now displays valid replies even when the model leaves the mascot
+  in a temporary state such as `listening`.
+- The Windows installation check now works when multiple Python executables
+  are on the hosted runner's search path.
 
 ## [2.0.0] - 2026-12-12
 
@@ -118,6 +119,7 @@ job feeds you choose and keeps everything else on your PC.
 - Windows binaries are not code-signed and may trigger SmartScreen.
 - The bundled catalog is a frozen snapshot and does not update in-app yet.
 
+[2.0.1]: https://github.com/emmzde/GiveMeJob/releases/tag/v2.0.1
 [2.0.0]: https://github.com/emmzde/GiveMeJob/releases/tag/v2.0.0
 [1.1.0]: https://github.com/emmzde/GiveMeJob/releases/tag/v1.1.0
 [1.0.0]: https://github.com/emmzde/GiveMeJob/releases/tag/v1.0.0

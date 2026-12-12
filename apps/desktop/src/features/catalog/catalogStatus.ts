@@ -58,6 +58,8 @@ export function catalogStageLabel(status: CatalogStatus): string {
       return t("catalogStageCatalog");
     case "checking_sqlite":
       return t("catalogStageSqlite");
+    case "building_library":
+      return t("catalogPreparing");
     case "activating":
       return t("catalogStageActivating");
     case "opening":

@@ -33,13 +33,51 @@ where
     opener(parsed.as_str()).map_err(|_| IpcError::OpenFailed)
 }
 
+/// The renderer selects a job, never a URL. Preserve the provider's tracking
+/// query byte for byte, and never launch archived, expired or closed offers.
+pub(crate) fn open_application_with<F, E>(
+    connection: &Connection,
+    job_id: &JobId,
+    opener: F,
+) -> Result<(), IpcError>
+where
+    F: FnOnce(&str) -> Result<(), E>,
+{
+    let application = connection
+        .query_row(
+            "SELECT j.apply_url FROM jobs AS j JOIN job_meta AS m ON j.id=m.job_id
+             WHERE j.id=?1 AND j.source='himalayas' AND j.snapshot_version='sync'
+             AND m.status='active'
+             AND (m.expires_at IS NULL OR julianday(m.expires_at) > julianday('now'))",
+            [job_id.as_i64()?],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(|_| IpcError::CatalogCorrupt)?
+        .flatten()
+        .ok_or(IpcError::NotFound)?;
+    let parsed = Url::parse(&application).map_err(|_| IpcError::OpenFailed)?;
+    if !application.starts_with("https://")
+        || application
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        || parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(IpcError::OpenFailed);
+    }
+    opener(&application).map_err(|_| IpcError::OpenFailed)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{cell::RefCell, convert::Infallible};
 
     use rusqlite::{params, Connection};
 
-    use super::open_original_with;
+    use super::{open_application_with, open_original_with};
     use crate::{ipc::IpcError, search::dto::JobId};
 
     fn fixture(url: Option<&str>) -> Connection {
@@ -86,6 +124,50 @@ mod tests {
             opened.into_inner().as_deref(),
             Some("https://example.test/jobs/1")
         );
+    }
+
+    #[test]
+    fn application_link_is_exact_and_only_for_current_applicable_jobs() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE jobs(id INTEGER PRIMARY KEY, source TEXT, snapshot_version TEXT, apply_url TEXT);
+             CREATE TABLE job_meta(job_id INTEGER PRIMARY KEY, status TEXT, expires_at TEXT);
+             INSERT INTO jobs VALUES(1,'himalayas','sync',NULL);
+             INSERT INTO job_meta VALUES(1,'active',NULL);"
+        ).unwrap();
+        let exact = "https://himalayas.app/company/jobs/role?x=Q%2Bz&id=3&src=Himalayas";
+        let set_url = |value: &str| db.execute("UPDATE jobs SET apply_url=?1", [value]).unwrap();
+        let original = || {
+            open_application_with(&db, &job_id("1"), |url| {
+                assert_eq!(url, exact);
+                Ok::<_, Infallible>(())
+            })
+        };
+        set_url(exact);
+        assert_eq!(original(), Ok(()));
+        for invalid in [
+            "file:///C:/private.txt",
+            "http://example.test",
+            "https://name@host/",
+            "https://foo.test/\nbar",
+        ] {
+            set_url(invalid);
+            assert_eq!(original(), Err(IpcError::OpenFailed));
+        }
+        set_url(exact);
+        db.execute("UPDATE job_meta SET status='closed'", [])
+            .unwrap();
+        assert_eq!(original(), Err(IpcError::NotFound));
+        db.execute(
+            "UPDATE job_meta SET status='active', expires_at='2001-01-01T02:00:00Z'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(original(), Err(IpcError::NotFound));
+        db.execute("UPDATE job_meta SET expires_at=NULL", [])
+            .unwrap();
+        db.execute("UPDATE jobs SET source='other'", []).unwrap();
+        assert_eq!(original(), Err(IpcError::NotFound));
     }
 
     #[test]

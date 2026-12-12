@@ -6,23 +6,85 @@ use super::contracts::{
     SetCustomApiRequest,
 };
 
-include!(concat!(env!("OUT_DIR"), "/demo_keys.rs"));
-
-const CUSTOM_API_KEY_TARGET: &str = "custom";
+// Previous releases stored the key and endpoint separately. Read that pair
+// only for legacy records; new saves replace both values in one vault write.
+const LEGACY_CUSTOM_KEY: &str = "custom";
 const CUSTOM_API_CONFIG_TARGET: &str = "custom-config";
 
-#[derive(Debug)]
 pub(crate) struct CustomApiCredentials {
     pub(crate) base_url: String,
     pub(crate) model: String,
     pub(crate) key: Zeroizing<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StoredCustomApi {
     base_url: String,
     model: String,
+    // None denotes a legacy record, Some("") denotes a keyless local server.
+    #[serde(default)]
+    key: Option<String>,
+}
+
+impl Drop for StoredCustomApi {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(key) = &mut self.key {
+            key.zeroize();
+        }
+    }
+}
+
+impl StoredCustomApi {
+    fn encode(
+        request: &SetCustomApiRequest,
+        current: Option<&CustomApiCredentials>,
+    ) -> Result<Zeroizing<String>, LlmError> {
+        request.validate()?;
+        let base_url = request.base_url.trim().trim_end_matches('/');
+        let key = if request.replace_key {
+            request.key.trim()
+        } else {
+            // Never carry a saved secret over to a different endpoint, even
+            // for a caller that bypasses the settings form.
+            let old = current
+                .filter(|value| value.base_url.trim_end_matches('/') == base_url)
+                .ok_or(LlmError::InvalidRequest)?;
+            old.key.as_str()
+        };
+        let record = Self {
+            base_url: base_url.to_owned(),
+            model: request.model.trim().to_owned(),
+            key: Some(key.to_owned()),
+        };
+        let encoded = Zeroizing::new(serde_json::to_string(&record).map_err(|_| LlmError::Local)?);
+        if encoded.len() > 2560 {
+            return Err(LlmError::InvalidRequest);
+        }
+        Ok(encoded)
+    }
+
+    fn decode(
+        encoded: &str,
+        legacy_key: impl FnOnce() -> Result<Option<Zeroizing<String>>, LlmError>,
+    ) -> Result<CustomApiCredentials, LlmError> {
+        let mut record: Self =
+            serde_json::from_str(encoded).map_err(|_| LlmError::InvalidRequest)?;
+        super::contracts::custom_endpoint(&record.base_url)?;
+        if record.model.trim().is_empty() || record.model.chars().any(char::is_control) {
+            return Err(LlmError::InvalidRequest);
+        }
+        let key = match record.key.take() {
+            Some(key) => Zeroizing::new(key),
+            None => legacy_key()?.unwrap_or_else(|| Zeroizing::new(String::new())),
+        };
+        Ok(CustomApiCredentials {
+            base_url: std::mem::take(&mut record.base_url),
+            model: std::mem::take(&mut record.model),
+            key,
+        })
+    }
 }
 
 pub(crate) trait CredentialSource: Send + Sync {
@@ -39,10 +101,16 @@ pub(crate) struct CredentialManager;
 
 impl CredentialManager {
     pub(crate) fn set_byok(&self, provider: EmmyProvider, key: &str) -> Result<(), LlmError> {
+        if provider == EmmyProvider::Custom {
+            return Err(LlmError::InvalidRequest);
+        }
         platform::write(provider, key)
     }
 
     pub(crate) fn clear_byok(&self, provider: EmmyProvider) -> Result<(), LlmError> {
+        if provider == EmmyProvider::Custom {
+            return Err(LlmError::InvalidRequest);
+        }
         platform::delete(provider)
     }
 
@@ -51,61 +119,19 @@ impl CredentialManager {
     }
 
     pub(crate) fn set_custom_api(&self, request: &SetCustomApiRequest) -> Result<(), LlmError> {
-        let stored = StoredCustomApi {
-            base_url: request.base_url.trim().trim_end_matches('/').to_owned(),
-            model: request.model.trim().to_owned(),
+        let current = if request.replace_key {
+            None
+        } else {
+            self.custom_api()?
         };
-        let encoded = serde_json::to_string(&stored).map_err(|_| LlmError::Local)?;
-        if request.replace_key {
-            if request.key.trim().is_empty() {
-                platform::delete_named(CUSTOM_API_KEY_TARGET)?;
-            } else {
-                platform::write_named(CUSTOM_API_KEY_TARGET, request.key.trim())?;
-            }
-        }
-        platform::write_named(CUSTOM_API_CONFIG_TARGET, &encoded)
+        let encoded = StoredCustomApi::encode(request, current.as_ref())?;
+        platform::write_named(CUSTOM_API_CONFIG_TARGET, &encoded)?;
+        platform::delete_named(LEGACY_CUSTOM_KEY)
     }
 
     pub(crate) fn clear_custom_api(&self) -> Result<(), LlmError> {
-        platform::delete_named(CUSTOM_API_CONFIG_TARGET)?;
-        platform::delete_named(CUSTOM_API_KEY_TARGET)
-    }
-
-    fn byok(&self, provider: EmmyProvider) -> Result<Option<Zeroizing<String>>, LlmError> {
-        platform::read(provider)
-    }
-
-    fn stored_custom_api(&self) -> Result<Option<StoredCustomApi>, LlmError> {
-        platform::read_named(CUSTOM_API_CONFIG_TARGET)?
-            .map(|encoded| serde_json::from_str(encoded.as_str()).map_err(|_| LlmError::Local))
-            .transpose()
-    }
-
-    fn demo(provider: EmmyProvider) -> Option<Zeroizing<String>> {
-        let provider_index = EmmyProvider::ALL
-            .iter()
-            .position(|candidate| *candidate == provider)?;
-        let encoded = DEMO_KEYS
-            .iter()
-            .find_map(|(name, bytes)| (*name == provider.as_str()).then_some(*bytes))?;
-        if encoded.is_empty() {
-            return None;
-        }
-        let decoded = Zeroizing::new(
-            encoded
-                .iter()
-                .enumerate()
-                .map(|(index, byte)| {
-                    let mask = 0x5a_u8
-                        .wrapping_add((provider_index as u8).wrapping_mul(29))
-                        .wrapping_add((index as u8).wrapping_mul(17));
-                    byte ^ mask
-                })
-                .collect::<Vec<_>>(),
-        );
-        std::str::from_utf8(decoded.as_slice())
-            .ok()
-            .map(|value| Zeroizing::new(value.to_owned()))
+        platform::delete_named(LEGACY_CUSTOM_KEY)?;
+        platform::delete_named(CUSTOM_API_CONFIG_TARGET)
     }
 }
 
@@ -114,56 +140,100 @@ impl CredentialSource for CredentialManager {
         if provider == EmmyProvider::Custom {
             return Ok(self.custom_api()?.map(|custom| custom.key));
         }
-        if let Some(byok) = self.byok(provider)? {
-            return Ok(Some(byok));
-        }
-        Ok(Self::demo(provider))
+        platform::read(provider)
     }
 
     fn configuration(&self) -> Result<EmmyConfiguration, LlmError> {
         let providers = EmmyProvider::ALL
             .into_iter()
             .map(|provider| {
-                let byok_configured = self.byok(provider)?.is_some();
-                let demo_available = Self::demo(provider).is_some();
+                let byok_configured = platform::read(provider)?.is_some();
                 Ok(EmmyProviderConfiguration {
                     provider,
-                    configured: byok_configured || demo_available,
+                    configured: byok_configured,
                     byok_configured,
-                    demo_available,
+                    // Retain the IPC field for existing clients, not the old key source.
+                    demo_available: false,
                 })
             })
             .collect::<Result<Vec<_>, LlmError>>()?;
-        let custom_api = self
-            .stored_custom_api()?
-            .map(|stored| {
-                let key_configured = platform::read_named(CUSTOM_API_KEY_TARGET)?.is_some();
-                Ok(CustomApiConfiguration {
-                    base_url: stored.base_url,
-                    model: stored.model,
-                    key_configured,
-                })
-            })
-            .transpose()?;
+        let (custom_api, available) = match self.custom_api() {
+            Ok(Some(custom)) => (
+                Some(CustomApiConfiguration {
+                    base_url: custom.base_url,
+                    model: custom.model,
+                    key_configured: !custom.key.is_empty(),
+                }),
+                true,
+            ),
+            Ok(None) => (None, providers.iter().any(|provider| provider.configured)),
+            // An unsafe legacy address may contain private parameters. Do not
+            // expose it or fall back to cloud providers. Allow reset/replacement.
+            Err(LlmError::InvalidRequest) => (
+                Some(CustomApiConfiguration {
+                    base_url: String::new(),
+                    model: String::new(),
+                    key_configured: false,
+                }),
+                false,
+            ),
+            Err(error) => return Err(error),
+        };
         Ok(EmmyConfiguration {
-            available: custom_api.is_some() || providers.iter().any(|provider| provider.configured),
+            available,
             providers,
             custom_api,
         })
     }
 
     fn custom_api(&self) -> Result<Option<CustomApiCredentials>, LlmError> {
-        self.stored_custom_api()?
-            .map(|stored| {
-                let key = platform::read_named(CUSTOM_API_KEY_TARGET)?
-                    .unwrap_or_else(|| Zeroizing::new(String::new()));
-                Ok(CustomApiCredentials {
-                    base_url: stored.base_url,
-                    model: stored.model,
-                    key,
+        platform::read_named(CUSTOM_API_CONFIG_TARGET)?
+            .map(|encoded| {
+                StoredCustomApi::decode(encoded.as_str(), || {
+                    platform::read_named(LEGACY_CUSTOM_KEY)
                 })
             })
             .transpose()
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    #[test]
+    fn public_release_binds_the_custom_secret_to_its_endpoint_without_touching_the_vault() {
+        let legacy = StoredCustomApi::decode(
+            r#"{"baseUrl":"https://api.example.test/v1","model":"local"}"#,
+            || Ok(Some(Zeroizing::new("synthetic-key".into()))),
+        )
+        .expect("valid previous settings");
+        let mut request = SetCustomApiRequest {
+            base_url: "https://api.example.test/v1/".into(),
+            model: "updated".into(),
+            key: String::new(),
+            replace_key: false,
+        };
+        let encoded = StoredCustomApi::encode(&request, Some(&legacy)).unwrap();
+        let saved =
+            StoredCustomApi::decode(&encoded, || panic!("must not read legacy key")).unwrap();
+        assert_eq!(saved.key.as_str(), "synthetic-key");
+        assert_eq!(saved.model, "updated");
+        request.base_url = "https://other.example.test/v1".into();
+        assert!(matches!(
+            StoredCustomApi::encode(&request, Some(&legacy)),
+            Err(LlmError::InvalidRequest)
+        ));
+        request.replace_key = true;
+        let encoded = StoredCustomApi::encode(&request, Some(&legacy)).unwrap();
+        let saved =
+            StoredCustomApi::decode(&encoded, || panic!("must not revive legacy key")).unwrap();
+        assert!(saved.key.is_empty());
+        assert!(StoredCustomApi::decode(
+            r#"{"baseUrl":"http://public.example.test/v1","model":"local"}"#,
+            || panic!("blocked before key lookup")
+        )
+        .is_err());
     }
 }
 
@@ -326,6 +396,7 @@ mod platform {
         }
 
         #[test]
+        #[ignore = "opt-in Windows Credential Manager integration test"]
         fn credential_manager_round_trip_uses_an_isolated_target() {
             let nonce = SystemTime::now()
                 .duration_since(UNIX_EPOCH)

@@ -55,6 +55,10 @@ pub(super) fn search_query() -> SearchQuery {
         sort: SearchSort::Relevance,
         limit: 2,
         cursor: None,
+        freshness: Default::default(),
+        posted_within_days: None,
+        companies: Vec::new(),
+        first_seen_after: None,
     }
 }
 
@@ -250,7 +254,7 @@ fn artifact_connection() -> Option<Connection> {
 fn filtered_ids(connection: &Connection, query: &SearchQuery) -> Vec<i64> {
     let query = validate_and_normalize(query).expect("filter query should normalize");
     let aliases = embedded_alias_maps().expect("embedded aliases should load");
-    let parts = build_query_parts(&query, aliases);
+    let parts = build_query_parts(&query, aliases, false);
     let sql = format!(
         "SELECT job.id {} {} ORDER BY job.id",
         parts.from, parts.where_clause
@@ -270,7 +274,7 @@ fn filtered_ids(connection: &Connection, query: &SearchQuery) -> Vec<i64> {
 fn query_plan(connection: &Connection, query: &SearchQuery) -> Vec<String> {
     let query = validate_and_normalize(query).expect("plan query should normalize");
     let aliases = embedded_alias_maps().expect("embedded aliases should load");
-    let parts = build_query_parts(&query, aliases);
+    let parts = build_query_parts(&query, aliases, false);
     let sql = format!(
         "EXPLAIN QUERY PLAN SELECT job.id {} {}",
         parts.from, parts.where_clause
@@ -828,6 +832,43 @@ fn suggestion_is_not_applied_and_only_appears_for_weak_first_page() {
         search_catalog(&connection, &strong, "catalog-v1").expect("search should work");
     assert!(strong_page.total.expect("first page total") > 3);
     assert_eq!(strong_page.suggestion, None);
+}
+
+#[test]
+fn relevance_first_page_counts_the_full_ranked_set_without_disturbing_cursors() {
+    let connection = fixture_catalog();
+    for text in [
+        "разработчик",
+        "Python",
+        "Python Developer",
+        "zzznosuchskill",
+    ] {
+        let mut query = search_query();
+        query.text = text.to_owned();
+        query.limit = 1;
+        let expected = filtered_ids(&connection, &query);
+        let first = search_catalog(&connection, &query, "catalog-v1").expect("ranked first page");
+        assert_eq!(first.total, Some(expected.len() as u64), "{text}");
+        assert_eq!(first.next_cursor.is_some(), expected.len() > 1, "{text}");
+        if let Some(cursor) = first.next_cursor {
+            let mut next = query.clone();
+            next.cursor = Some(cursor);
+            let second =
+                search_catalog(&connection, &next, "catalog-v1").expect("ranked next page");
+            assert_eq!(second.total, None);
+            assert_ne!(first.items[0].id, second.items[0].id);
+        }
+        let ordered = collect_all_ids(&connection, query.clone());
+        query.limit = 50;
+        let single = collect_all_ids(&connection, query);
+        assert_eq!(ordered, single, "{text}");
+        let mut ids = ordered
+            .iter()
+            .map(|id| id.parse::<i64>().expect("numeric ID"))
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, expected, "{text}");
+    }
 }
 
 #[test]

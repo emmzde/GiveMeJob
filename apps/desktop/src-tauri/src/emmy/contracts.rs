@@ -39,11 +39,18 @@ pub(crate) enum EmmyProvider {
     Gemini,
     Openrouter,
     Cerebras,
+    Anthropic,
     Custom,
 }
 
 impl EmmyProvider {
-    pub(crate) const ALL: [Self; 4] = [Self::Groq, Self::Gemini, Self::Openrouter, Self::Cerebras];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Groq,
+        Self::Gemini,
+        Self::Openrouter,
+        Self::Cerebras,
+        Self::Anthropic,
+    ];
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
@@ -51,6 +58,7 @@ impl EmmyProvider {
             Self::Gemini => "gemini",
             Self::Openrouter => "openrouter",
             Self::Cerebras => "cerebras",
+            Self::Anthropic => "anthropic",
             Self::Custom => "custom",
         }
     }
@@ -162,6 +170,9 @@ pub(crate) enum EmmyToolResult {
     },
     GetMatchBreakdown {
         job_id: JobId,
+        // Historical records without provenance are display-only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
         breakdown: Option<MatchBreakdown>,
     },
     SetShortlist {
@@ -299,6 +310,9 @@ impl EmmyResponse {
     rename_all = "snake_case",
     deny_unknown_fields
 )]
+// Tool calls are parsed once per model turn and consumed immediately; boxing the
+// search query would only add indirection to the wire format's hot path.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum EmmyToolCall {
     SearchJobs(SearchQuery),
     GetJob(JobToolArgs),
@@ -373,6 +387,7 @@ pub(crate) enum LlmError {
     Schema,
     Unavailable,
     ToolLimit,
+    SourceRestricted,
     InvalidRequest,
     Local,
 }
@@ -415,6 +430,7 @@ impl<'de> Deserialize<'de> for LlmError {
             "schema" => Ok(Self::Schema),
             "unavailable" => Ok(Self::Unavailable),
             "tool_limit" => Ok(Self::ToolLimit),
+            "source_restricted" => Ok(Self::SourceRestricted),
             "invalid_request" => Ok(Self::InvalidRequest),
             "local" => Ok(Self::Local),
             _ => Err(D::Error::custom("unknown LLM error code")),
@@ -495,7 +511,7 @@ pub(crate) struct CustomApiConfiguration {
     pub(crate) key_configured: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SetCustomApiRequest {
     pub(crate) base_url: String,
@@ -504,20 +520,49 @@ pub(crate) struct SetCustomApiRequest {
     pub(crate) replace_key: bool,
 }
 
+impl Drop for SetCustomApiRequest {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.key.zeroize();
+    }
+}
+
+/// Accept plaintext only for a local model on loopback. Query parameters and
+/// URL credentials must never be returned to the renderer as public settings.
+pub(crate) fn custom_endpoint(base_url: &str) -> Result<Url, LlmError> {
+    let base = base_url.trim();
+    let url = Url::parse(base).map_err(|_| LlmError::InvalidRequest)?;
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if (url.scheme() == "https" || (url.scheme() == "http" && local))
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && !base.contains(['\\', '@'])
+        && !base.chars().any(char::is_whitespace)
+        && base.len() <= 2_048
+    {
+        Ok(url)
+    } else {
+        Err(LlmError::InvalidRequest)
+    }
+}
+
+fn valid_key(key: &str) -> bool {
+    key.len() <= 512 && key.bytes().all(|c| c.is_ascii_graphic())
+}
+
 impl SetCustomApiRequest {
     pub(crate) fn validate(&self) -> Result<(), LlmError> {
-        let base_url = self.base_url.trim();
+        custom_endpoint(&self.base_url)?;
         let model = self.model.trim();
         let key = self.key.trim();
-        let url = Url::parse(base_url).map_err(|_| LlmError::InvalidRequest)?;
-        let valid_url = matches!(url.scheme(), "http" | "https")
-            && url.host_str().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && base_url.chars().count() <= 2_048;
-        let valid_model = (1..=200).contains(&model.chars().count());
-        let valid_key = key.chars().count() <= 512;
-        if valid_url && valid_model && valid_key {
+        if (1..=200).contains(&model.chars().count())
+            && !model.chars().any(char::is_control)
+            && valid_key(key)
+            && (self.replace_key || key.is_empty())
+        {
             Ok(())
         } else {
             Err(LlmError::InvalidRequest)
@@ -525,7 +570,7 @@ impl SetCustomApiRequest {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SetProviderKeyRequest {
     pub(crate) provider: EmmyProvider,
@@ -534,8 +579,8 @@ pub(crate) struct SetProviderKeyRequest {
 
 impl SetProviderKeyRequest {
     pub(crate) fn validate(&self) -> Result<(), LlmError> {
-        let length = self.key.trim().chars().count();
-        if (8..=512).contains(&length) {
+        let key = self.key.trim();
+        if self.provider != EmmyProvider::Custom && key.len() >= 8 && valid_key(key) {
             Ok(())
         } else {
             Err(LlmError::InvalidRequest)
@@ -566,6 +611,36 @@ mod tests {
     use serde_json::json;
 
     use super::{EmmyModelOutput, EmmyProvider, EmmyToolCall, LlmError};
+
+    #[test]
+    fn public_release_limits_connection_settings_to_safe_destinations() {
+        for address in [
+            "https://example.test/v1",
+            "http://localhost:1234/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://[::1]:11434/v1",
+        ] {
+            assert!(super::custom_endpoint(address).is_ok());
+        }
+        for address in [
+            "http://example.test/v1",
+            "http://localhost.example.test/v1",
+            "https://user@example.test/v1",
+            "https://example.test/v1?key=sample",
+            "https://example.test/v1#fragment",
+            "file:///models",
+        ] {
+            assert_eq!(
+                super::custom_endpoint(address),
+                Err(LlmError::InvalidRequest)
+            );
+        }
+        let direct = super::SetProviderKeyRequest {
+            provider: EmmyProvider::Custom,
+            key: "synthetic-key".into(),
+        };
+        assert_eq!(direct.validate(), Err(LlmError::InvalidRequest));
+    }
 
     #[test]
     fn strict_model_output_accepts_only_closed_response_shape() {
@@ -647,8 +722,9 @@ mod tests {
 
     #[test]
     fn provider_and_error_enums_are_closed_and_include_cerebras() {
-        assert_eq!(EmmyProvider::ALL.len(), 4);
+        assert_eq!(EmmyProvider::ALL.len(), 5);
         assert_eq!(EmmyProvider::ALL[3], EmmyProvider::Cerebras);
+        assert_eq!(EmmyProvider::ALL[4], EmmyProvider::Anthropic);
         assert!(serde_json::from_value::<LlmError>(json!({
             "code": "timeout",
             "providerMessage": "secret raw response"

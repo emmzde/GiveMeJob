@@ -4,7 +4,9 @@ use rusqlite::types::Value;
 
 use super::{
     aliases::{AliasMaps, ResolvedQuery},
-    dto::{EffectiveSort, EmploymentType, RemoteMode, SearchQuery, SearchSort, Seniority},
+    dto::{
+        EffectiveSort, EmploymentType, Freshness, RemoteMode, SearchQuery, SearchSort, Seniority,
+    },
     normalization::{fts_exact_literal, fts_literal},
 };
 
@@ -17,7 +19,8 @@ pub(super) const BM25_SEARCH_ALIASES_WEIGHT: f64 = 1.0;
 pub(super) const WEAK_RESULT_MAX_TOTAL: u64 = 3;
 
 pub(super) struct QueryParts {
-    pub(super) from: &'static str,
+    pub(super) from: String,
+    pub(super) library: bool,
     pub(super) where_clause: String,
     pub(super) where_parameters: Vec<Value>,
     pub(super) effective_sort: EffectiveSort,
@@ -31,7 +34,11 @@ pub(super) struct RelevanceProjection {
     pub(super) parameters: Vec<Value>,
 }
 
-pub(super) fn build_query_parts(request: &SearchQuery, aliases: &AliasMaps) -> QueryParts {
+pub(super) fn build_query_parts(
+    request: &SearchQuery,
+    aliases: &AliasMaps,
+    library: bool,
+) -> QueryParts {
     let resolved_query = (!request.text.is_empty()).then(|| aliases.resolve(&request.text));
     let fts_query = resolved_query.as_ref().map(build_fts_expression);
     let has_filters = !request.skills.is_empty()
@@ -41,10 +48,13 @@ pub(super) fn build_query_parts(request: &SearchQuery, aliases: &AliasMaps) -> Q
         || !request.employment_types.is_empty()
         || request.salary_min_usd_year.is_some()
         || request.salary_known_only
-        || !request.sources.is_empty();
+        || !request.sources.is_empty()
+        || !request.companies.is_empty()
+        || request.posted_within_days.is_some()
+        || library;
     let mut predicates = Vec::new();
     let mut parameters = Vec::new();
-    let from = if let Some(fts_query) = fts_query.as_ref() {
+    let base_from = if let Some(fts_query) = fts_query.as_ref() {
         predicates.push("jobs_fts MATCH ?".to_owned());
         parameters.push(Value::Text(fts_query.clone()));
         if has_filters {
@@ -55,6 +65,38 @@ pub(super) fn build_query_parts(request: &SearchQuery, aliases: &AliasMaps) -> Q
     } else {
         "FROM jobs AS job"
     };
+    let from = if library {
+        // CROSS JOIN pins the join order: SQLite must not start from job_meta and
+        // re-run the full-text query once per lifecycle row.
+        format!("{base_from} CROSS JOIN job_meta AS meta ON meta.job_id = job.id")
+    } else {
+        base_from.to_owned()
+    };
+    if library {
+        predicates.push("meta.duplicate_of IS NULL".to_owned());
+        match request.freshness {
+            Freshness::Open => predicates.push("meta.status IN ('active', 'stale')".to_owned()),
+            Freshness::Active => predicates.push("meta.status = 'active'".to_owned()),
+            Freshness::All => predicates.push("job.snapshot_version <> 'withdrawn'".to_owned()),
+        }
+        if let Some(after) = request.first_seen_after.as_ref() {
+            predicates.push("meta.first_seen_at > ?".to_owned());
+            parameters.push(Value::Text(after.clone()));
+        }
+    }
+    if let Some(days) = request.posted_within_days {
+        let cutoff = crate::timeutil::unix_to_rfc3339(
+            crate::timeutil::now_unix() - i64::from(days) * crate::timeutil::DAY_SECONDS,
+        );
+        predicates.push("job.posted_at >= ?".to_owned());
+        parameters.push(Value::Text(cutoff));
+    }
+    push_text_in_filter(
+        "job.company COLLATE NOCASE",
+        &request.companies,
+        &mut predicates,
+        &mut parameters,
+    );
 
     push_skill_filter(&request.skills, &mut predicates, &mut parameters);
     push_location_filter(&request.locations, &mut predicates, &mut parameters);
@@ -115,6 +157,7 @@ pub(super) fn build_query_parts(request: &SearchQuery, aliases: &AliasMaps) -> Q
     };
     QueryParts {
         from,
+        library,
         where_clause,
         where_parameters: parameters,
         effective_sort,

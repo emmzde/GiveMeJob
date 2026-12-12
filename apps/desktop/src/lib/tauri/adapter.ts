@@ -9,7 +9,7 @@ export interface TauriAdapter {
   listen(event: string, onPayload: (payload: unknown) => void): Promise<Unlisten>;
 }
 
-export const tauriAdapter: TauriAdapter = {
+const desktopAdapter: TauriAdapter = {
   isAvailable() {
     return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
   },
@@ -19,4 +19,17 @@ export const tauriAdapter: TauriAdapter = {
   listen(event, onPayload) {
     return listen<unknown>(event, ({ payload }) => onPayload(payload));
   },
+};
+
+let override: TauriAdapter | null = null;
+
+/** Tests replace the desktop bridge with an in-memory backend. */
+export function setTauriAdapterOverride(adapter: TauriAdapter | null): void {
+  override = adapter;
+}
+
+export const tauriAdapter: TauriAdapter = {
+  isAvailable: () => (override ?? desktopAdapter).isAvailable(),
+  invoke: (command, args) => (override ?? desktopAdapter).invoke(command, args),
+  listen: (event, onPayload) => (override ?? desktopAdapter).listen(event, onPayload),
 };

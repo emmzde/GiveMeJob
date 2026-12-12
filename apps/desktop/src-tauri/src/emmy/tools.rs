@@ -10,6 +10,7 @@ use super::contracts::{
     EmmyComparison, EmmyComparisonRow, EmmyJobSnapshot, EmmyToolCall, EmmyToolResult, LlmError,
     ShortlistConfirmationStatus, ShortlistPreview, MAX_JOB_CARDS,
 };
+use super::source_policy;
 
 const MAX_DESCRIPTION_EXCERPT: usize = 1_200;
 
@@ -26,9 +27,18 @@ impl ToolExecutor {
 
     pub(crate) async fn execute(&self, call: &EmmyToolCall) -> Result<EmmyToolResult, LlmError> {
         call.validate()?;
+        let result = self.execute_local(call).await?;
+        if !source_policy::allows_result(&result) {
+            return Err(LlmError::SourceRestricted);
+        }
+        Ok(result)
+    }
+
+    async fn execute_local(&self, call: &EmmyToolCall) -> Result<EmmyToolResult, LlmError> {
         match call {
             EmmyToolCall::SearchJobs(query) => {
                 let mut query = query.clone();
+                source_policy::restrict_search(&mut query.sources)?;
                 query.limit = query.limit.min(MAX_JOB_CARDS as u32);
                 let page = run_catalog_handle_query(
                     self.catalog.clone(),
@@ -84,18 +94,21 @@ impl ToolExecutor {
                 let job_id = args.job_id.clone();
                 let result_job_id = job_id.clone();
                 let user = self.user.clone();
-                let breakdown =
+                let (source, breakdown) =
                     run_catalog_handle_query(self.catalog.clone(), move |connection, _| {
-                        let Some(profile) = user.get_profile()? else {
-                            return Ok(None);
-                        };
                         let job = get_job_detail(connection, &job_id)?;
-                        compute_match(&profile, &job).map(Some)
+                        let breakdown = user
+                            .get_profile()?
+                            .as_ref()
+                            .map(|profile| compute_match(profile, &job))
+                            .transpose()?;
+                        Ok((job.source, breakdown))
                     })
                     .await
                     .map_err(map_local_error)?;
                 Ok(EmmyToolResult::GetMatchBreakdown {
                     job_id: result_job_id,
+                    source: Some(source),
                     breakdown,
                 })
             }
@@ -121,21 +134,7 @@ impl ToolExecutor {
 }
 
 pub(crate) fn summary(job: &JobDetail) -> JobSummary {
-    JobSummary {
-        id: job.id.clone(),
-        title: job.title.clone(),
-        company: job.company.clone(),
-        location_text: job.location_text.clone(),
-        remote_mode: job.remote_mode,
-        seniority: job.seniority,
-        salary_min: job.salary_min,
-        salary_max: job.salary_max,
-        salary_currency: job.salary_currency.clone(),
-        salary_period: job.salary_period.clone(),
-        posted_at: job.posted_at.clone(),
-        source: job.source.clone(),
-        attribution: job.attribution.clone(),
-    }
+    JobSummary::from(job)
 }
 
 fn snapshot(job: &JobDetail) -> EmmyJobSnapshot {
@@ -228,7 +227,7 @@ mod tests {
                      ) VALUES (
                        ?1, ?2, ?3, lower(?3), 'Local Co', 'local co', ?4, 'senior',
                        'full_time', 'remote', 'Remote', 100000, 130000, 'USD', 'year',
-                       115000, '2026-07-30T00:00:00Z', 'fixture', ?5, 'Fixture', ?6, '1'
+                       115000, '2026-07-30T00:00:00Z', 'jobicy', ?5, 'Fixture', ?6, '1'
                      )",
                     params![
                         id,
@@ -268,6 +267,10 @@ mod tests {
             sort: SearchSort::Relevance,
             limit: 8,
             cursor: None,
+            freshness: Default::default(),
+            posted_within_days: None,
+            companies: Vec::new(),
+            first_seen_after: None,
         }
     }
 
@@ -299,6 +302,48 @@ mod tests {
                 .execute(&call)
                 .await
                 .expect("closed local tool should execute");
+        }
+    }
+
+    #[tokio::test]
+    async fn restricted_rows_are_filtered_before_ranking_and_blocked_by_id() {
+        let fixture = Fixture::new();
+        let source = Connection::open(&fixture.executor.catalog.path).unwrap();
+        source
+            .execute("UPDATE jobs SET source = 'himalayas' WHERE id = 1", [])
+            .unwrap();
+        drop(source);
+        let mut filter = query();
+        filter.text.clear();
+        filter.limit = 1;
+        let result = fixture
+            .executor
+            .execute(&EmmyToolCall::SearchJobs(filter.clone()))
+            .await
+            .unwrap();
+        let EmmyToolResult::SearchJobs { items, .. } = result else {
+            panic!("search result expected")
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Backend Engineer");
+        filter.sources = vec!["himalayas".into()];
+        let id = JobId::parse("1").unwrap();
+        for call in [
+            EmmyToolCall::SearchJobs(filter),
+            EmmyToolCall::GetJob(JobToolArgs { job_id: id.clone() }),
+            EmmyToolCall::GetMatchBreakdown(JobToolArgs { job_id: id.clone() }),
+            EmmyToolCall::CompareJobs(CompareJobsArgs {
+                job_ids: vec![id.clone(), JobId::parse("2").unwrap()],
+            }),
+            EmmyToolCall::SetShortlist(SetShortlistArgs {
+                job_id: id,
+                saved: true,
+            }),
+        ] {
+            assert_eq!(
+                fixture.executor.execute(&call).await,
+                Err(LlmError::SourceRestricted)
+            );
         }
     }
 

@@ -10,6 +10,12 @@ const FEEDBACK_URL: &str = "https://github.com/emmzde/GiveMeJob/issues";
 pub(crate) enum SupportLink {
     Github,
     Feedback,
+    Himalayas,
+    Remoteok,
+    Remotive,
+    Jobicy,
+    Jobtech,
+    Trudvsem,
 }
 
 impl SupportLink {
@@ -17,6 +23,12 @@ impl SupportLink {
         match self {
             Self::Github => GITHUB_PROFILE_URL,
             Self::Feedback => FEEDBACK_URL,
+            Self::Himalayas => "https://himalayas.app/",
+            Self::Remoteok => "https://remoteok.com/",
+            Self::Remotive => "https://remotive.com/",
+            Self::Jobicy => "https://jobicy.com/",
+            Self::Jobtech => "https://arbetsformedlingen.se/platsbanken/",
+            Self::Trudvsem => "https://trudvsem.ru/",
         }
     }
 }
@@ -39,6 +51,15 @@ mod tests {
     fn opens_only_the_fixed_project_links() {
         for (link, expected) in [
             (SupportLink::Github, "https://github.com/emmzde"),
+            (SupportLink::Himalayas, "https://himalayas.app/"),
+            (SupportLink::Remoteok, "https://remoteok.com/"),
+            (SupportLink::Remotive, "https://remotive.com/"),
+            (SupportLink::Jobicy, "https://jobicy.com/"),
+            (
+                SupportLink::Jobtech,
+                "https://arbetsformedlingen.se/platsbanken/",
+            ),
+            (SupportLink::Trudvsem, "https://trudvsem.ru/"),
             (
                 SupportLink::Feedback,
                 "https://github.com/emmzde/GiveMeJob/issues",

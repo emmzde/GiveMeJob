@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { loadMatchBatches } from "@/features/match/hooks";
+import { loadMatchBatches, matchWindows } from "@/features/match/hooks";
 import { jobIdSchema } from "@/lib/catalog";
 
 const matchMocks = vi.hoisted(() => ({
@@ -14,9 +14,7 @@ vi.mock("@/lib/match", async (importOriginal) => {
 
 describe("match query batching", () => {
   it("keeps every IPC request within the 200-job boundary", async () => {
-    const jobIds = Array.from({ length: 201 }, (_, index) =>
-      jobIdSchema.parse(String(index + 1)),
-    );
+    const jobIds = Array.from({ length: 201 }, (_, index) => jobIdSchema.parse(String(index + 1)));
     matchMocks.getMatchBreakdowns.mockImplementation(async (batch) =>
       batch.map((jobId: (typeof jobIds)[number]) => ({
         jobId,
@@ -46,4 +44,11 @@ describe("match query batching", () => {
     await expect(loadMatchBatches([])).resolves.toEqual([]);
     expect(matchMocks.getMatchBreakdowns).not.toHaveBeenCalled();
   });
+});
+
+it("keeps the same match batch when loading more jobs and skips offscreen pages", () => {
+  const ids = Array.from({ length: 1200 }, (_, i) => jobIdSchema.parse(String(i + 1)));
+  expect(matchWindows(ids, 0, 12)).toEqual(matchWindows(ids.slice(0, 40), 0, 12));
+  expect(matchWindows(ids, 710, 735)).toEqual([ids.slice(680, 720), ids.slice(720, 760)]);
+  expect(matchWindows([], 0, -1)).toEqual([]);
 });

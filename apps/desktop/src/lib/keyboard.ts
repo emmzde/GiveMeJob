@@ -7,3 +7,11 @@ export function isEditableTarget(target: EventTarget | null): boolean {
     (editableAncestor !== null && editableAncestor.contentEditable !== "false")
   );
 }
+
+// Letter shortcuts should work with the Russian keyboard layout as well.
+export function shortcutKey(event: KeyboardEvent): string {
+  if (/^Key[A-Z]$/.test(event.code)) return event.code.slice(3).toLowerCase();
+  if (event.code === "Comma") return ",";
+  if (event.code === "Slash") return event.shiftKey ? "?" : "/";
+  return event.key.toLowerCase();
+}

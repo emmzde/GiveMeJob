@@ -1,0 +1,49 @@
+/* Search scopes preserve the query and keyboard focus. */
+.palette .palette-input { border-bottom: 0; }
+.palette .palette-clear {
+  display: grid;
+  place-items: center;
+  flex: none;
+  border-radius: var(--r-1);
+  width: 30px;
+  height: 30px;
+  color: var(--text-secondary);
+}
+.palette .palette-clear:hover { background: var(--active); color: var(--text); }
+.palette .palette-clear svg { width: 17px; height: 17px; }
+.palette-scopes {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 0 18px 12px;
+  scrollbar-width: thin;
+  border-bottom: 1px solid var(--line);
+}
+.palette-scopes > button {
+  flex: none;
+  padding: 6px 11px;
+  font-size: var(--type-control);
+  line-height: 1.35;
+  letter-spacing: -.01em;
+  font-weight: 500;
+  color: var(--text-secondary);
+  border-radius: var(--r-2);
+  transition: background-color var(--dur-1), color var(--dur-1);
+}
+.palette-scopes > button:hover { background: var(--hover); color: var(--text); }
+.palette-scopes > button[aria-pressed=true] { background: var(--accent-soft); color: var(--accent-text); }
+.palette-scope-key { margin-left: auto; }
+.palette-error { color: var(--text-secondary); font-size: var(--type-meta); padding: 6px 18px; }
+.palette [cmdk-item] .meta.truncate { max-width: 48%; }
+@media (max-height: 680px), (max-width: 680px) {
+  .palette-scopes { gap: 3px; padding: 0 10px 8px; }
+  .palette-scopes > button { font-size: var(--type-meta); padding-inline: 8px; }
+}
+@media (max-width: 590px) {
+  .palette-scope-key { display: none; }
+}
+@media (pointer: coarse) {
+  .palette-scopes > button, .palette .palette-clear { min-height: 44px; }
+}

@@ -1,6 +1,6 @@
 [package]
 name = "givemejob-desktop"
-version = "1.1.0"
+version = "2.0.0"
 description = "GiveMeJob desktop application"
 authors = ["GiveMeJob contributors"]
 edition = "2021"
@@ -27,21 +27,29 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+aho-corasick = "1"
 base64 = "0.22"
 fs2 = "0.4"
 httpdate = "1"
+pdf-extract = "0.9"
+quick-xml = "0.37"
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "rustls-tls"] }
-rusqlite = { version = "0.38", features = ["bundled"] }
+rusqlite = { version = "0.38", features = ["bundled", "backup"] }
 schemars = { version = "1", features = ["derive"] }
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-tauri = { version = "2", features = [] }
+tauri = { version = "~2.12", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
 tauri-plugin-opener = "2"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 unicode-normalization = "0.1"
 zeroize = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 zstd = "0.13"
 
 [dev-dependencies]

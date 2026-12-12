@@ -1,143 +1,182 @@
-import { Minus, Search, Settings2, SlidersHorizontal, Square, X } from "lucide-react";
-import type { ReactNode, RefObject } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { Keyboard, Minus, PanelLeft, RefreshCw, Search, Square, X } from "lucide-react";
+import type { RefObject } from "react";
 
 import { useAppUiStore } from "@/app/store/appUiStore";
-import { BrandMark, BrandWordmark } from "@/components/brand/BrandMark";
-import { catalogStateLabel, isCatalogError } from "@/features/catalog/catalogStatus";
+import { Kbd } from "@/components/ui/controls";
+import { isCatalogError, isCatalogWorking } from "@/features/catalog/catalogStatus";
 import type { CatalogViewState } from "@/features/catalog/catalogStatus";
 import { EmmyAvatar } from "@/features/emmy/EmmyAvatar";
-import { useEmmyConfiguration } from "@/features/emmy/hooks";
-import { t } from "@/lib/i18n";
+import { useStartSync, useSyncStatus } from "@/features/sync/hooks";
+import { formatRelative } from "@/lib/format";
+import { t, tf } from "@/lib/i18n";
+import { isDesktop } from "@/lib/ipc";
+import { systemApi, systemKeys } from "@/lib/system";
 import { desktopWindow } from "@/lib/tauri/window";
-import { cn } from "@/lib/utils";
 
-interface DesktopTitlebarProps {
-  catalog: CatalogViewState;
-  commandTriggerRef?: RefObject<HTMLButtonElement | null>;
-}
+function SyncIndicator({ catalog }: { catalog: CatalogViewState }) {
+  const status = useSyncStatus();
+  const startSync = useStartSync();
+  const openSettings = useAppUiStore((state) => state.openSettings);
+  const data = status.data;
 
-function WindowButton({
-  children,
-  danger = false,
-  label,
-  onClick,
-}: {
-  children: ReactNode;
-  danger?: boolean;
-  label: string;
-  onClick(): Promise<void>;
-}) {
+  if (isCatalogWorking(catalog)) {
+    return (
+      <span className="sync-pill" role="status" title={t("catalogPreparing")}>
+        <span className="spinner" aria-hidden="true" />
+        <span>{t("catalogPreparing")}</span>
+      </span>
+    );
+  }
+  if (isCatalogError(catalog)) {
+    return (
+      <button className="sync-pill" onClick={() => openSettings("data")} title={t("catalogError")} type="button">
+        <span className="dot dot-bad" aria-hidden="true" />
+        <span>{t("catalogError")}</span>
+      </button>
+    );
+  }
+  if (!isDesktop() || !data) return null;
+  if (data.running) {
+    const progress = data.progress;
+    return (
+      <button className="sync-pill" onClick={() => openSettings("sources")} title={t("syncOpenSources")} type="button">
+        <span className="spinner" aria-hidden="true" />
+        <span className="tabular">
+          {progress && progress.total > 0
+            ? tf("syncingProgress", { done: progress.done, total: progress.total })
+            : t("syncing")}
+        </span>
+      </button>
+    );
+  }
+  const updated = formatRelative(data.lastSuccessAt);
   return (
     <button
-      aria-label={label}
-      className={cn("window-button", danger && "window-button-danger")}
-      onClick={() => void onClick()}
+      className="sync-pill sync-action"
+      disabled={startSync.isPending}
+      onClick={() => startSync.mutate()}
+      aria-label={t("syncNowHint")}
+      title={t("syncNowHint")}
       type="button"
     >
-      {children}
+      <span
+        className={`dot ${data.error || data.lastRun?.status === "failed" ? "dot-warn" : data.lastSuccessAt ? "dot-good" : ""}`}
+        aria-hidden="true"
+      />
+      <span>{updated ? tf("syncUpdatedAgo", { when: updated }) : t("syncNever")}</span>
+      <RefreshCw aria-hidden="true" className="size-3.5" />
     </button>
   );
 }
 
-export function DesktopTitlebar({ catalog, commandTriggerRef }: DesktopTitlebarProps) {
-  const panel = useAppUiStore((state) => state.panel);
-  const screen = useAppUiStore((state) => state.screen);
-  const selectedId = useAppUiStore((state) => state.selectedId);
-  const filtersVisible = useAppUiStore((state) => state.filtersVisible);
+export function DesktopTitlebar({
+  catalog,
+  commandTriggerRef,
+}: {
+  catalog: CatalogViewState;
+  commandTriggerRef?: RefObject<HTMLButtonElement | null>;
+}) {
   const setCommandPaletteOpen = useAppUiStore((state) => state.setCommandPaletteOpen);
-  const setPanel = useAppUiStore((state) => state.setPanel);
-  const setScreen = useAppUiStore((state) => state.setScreen);
-  const toggleFilters = useAppUiStore((state) => state.toggleFilters);
-  const catalogError = isCatalogError(catalog);
-  const emmy = useEmmyConfiguration();
-  const emmyOpen = panel === "emmy";
-  const emmyButtonLabel = emmyOpen ? t("closeEmmy") : t("openEmmy");
-  const mascotState = emmy.isPending
-    ? "thinking"
-    : emmy.data?.available
-      ? emmyOpen
-        ? "listening"
-        : "idle"
-      : "offline";
-
-  function toggleEmmy(): void {
-    setPanel(emmyOpen ? (selectedId === null ? null : "job_detail") : "emmy");
-  }
+  const emmyOpen = useAppUiStore((state) => state.emmyOpen);
+  const sidebarCollapsed = useAppUiStore((s) => s.sidebarCollapsed);
+  const toggleSidebar = useAppUiStore((s) => s.toggleSidebar);
+  const setShortcutsOpen = useAppUiStore((s) => s.setShortcutsOpen);
+  const toggleEmmy = useAppUiStore((state) => state.toggleEmmy);
+  const update = useQuery({ queryKey: systemKeys.update, queryFn: systemApi.lastUpdateInfo, staleTime: 60_000 });
+  const openSettings = useAppUiStore((state) => state.openSettings);
 
   return (
-    <header className="desktop-titlebar" data-tauri-drag-region>
+    <header className="titlebar" data-tauri-drag-region>
       <div className="titlebar-brand" data-tauri-drag-region>
-        <BrandMark size={28} />
-        <BrandWordmark />
-      </div>
-
-      <div className="titlebar-main" data-tauri-drag-region>
-        <span className="flex-1" data-tauri-drag-region />
+        <img alt="" src="/brand/mark-56.png" />
+        <span data-tauri-drag-region>GiveMeJob!</span>
         <button
-          aria-label={t("openCommandPalette")}
-          className="titlebar-search"
-          onClick={() => setCommandPaletteOpen(true)}
-          ref={commandTriggerRef}
+          className="btn btn-ghost btn-icon toggle-nav"
+          aria-controls="workspace-navigation"
+          aria-expanded={!sidebarCollapsed}
+          aria-label={t(sidebarCollapsed ? "expandNav" : "collapseNav")}
+          title={t(sidebarCollapsed ? "expandNav" : "collapseNav")}
           type="button"
+          onClick={toggleSidebar}
         >
-          <Search aria-hidden="true" className="size-4 shrink-0" />
-          <span className="titlebar-search-text">{t("commandSearch")}</span>
-          <kbd aria-hidden="true">Ctrl K</kbd>
-        </button>
-        {screen === "search" ? (
-          <button
-            aria-expanded={filtersVisible}
-            aria-label={filtersVisible ? t("hideFilters") : t("showFilters")}
-            className="titlebar-icon-button titlebar-filter-toggle"
-            data-active={filtersVisible ? "true" : "false"}
-            onClick={toggleFilters}
-            title={filtersVisible ? t("hideFilters") : t("showFilters")}
-            type="button"
-          >
-            <SlidersHorizontal aria-hidden="true" className="size-[18px]" />
-          </button>
-        ) : null}
-        <button
-          aria-label={t("settings")}
-          aria-pressed={screen === "settings"}
-          className="titlebar-icon-button"
-          onClick={() => setScreen("settings")}
-          title={t("settings")}
-          type="button"
-        >
-          <Settings2 aria-hidden="true" className="size-[18px]" />
-        </button>
-        <button
-          aria-label={emmyButtonLabel}
-          aria-pressed={emmyOpen}
-          className="emmy-titlebar-trigger"
-          onClick={toggleEmmy}
-          title={emmyButtonLabel}
-          type="button"
-        >
-          <EmmyAvatar className="emmy-titlebar-avatar" state={mascotState} />
-          {emmy.data?.available ? <span aria-hidden="true" className="emmy-titlebar-presence" /> : null}
+          <PanelLeft aria-hidden="true" />
         </button>
       </div>
-
-      <div className="window-controls">
-        <WindowButton label={t("windowMinimize")} onClick={desktopWindow.minimize}>
-          <Minus aria-hidden="true" className="size-4" />
-        </WindowButton>
-        <WindowButton label={t("windowMaximize")} onClick={desktopWindow.toggleMaximize}>
-          <Square aria-hidden="true" className="size-3" />
-        </WindowButton>
-        <WindowButton danger label={t("windowClose")} onClick={desktopWindow.close}>
-          <X aria-hidden="true" className="size-4" />
-        </WindowButton>
-      </div>
-      <span
-        aria-live={catalogError ? "assertive" : "polite"}
-        className="sr-only"
-        role={catalogError ? "alert" : "status"}
+      <button
+        aria-keyshortcuts="Control+K"
+        aria-label={t("commandTrigger")}
+        aria-haspopup="dialog"
+        className="titlebar-command"
+        onClick={() => setCommandPaletteOpen(true)}
+        ref={commandTriggerRef}
+        type="button"
       >
-        {catalogStateLabel(catalog)}
-      </span>
+        <Search aria-hidden="true" />
+        <span>{t("commandTrigger")}</span>
+        <span className="command-keys" aria-hidden="true">
+          <Kbd>Ctrl</Kbd>
+          <Kbd>K</Kbd>
+        </span>
+      </button>
+      <div className="titlebar-end" data-tauri-drag-region>
+        {update.data?.available && (
+          <button className="badge badge-accent" onClick={() => openSettings("updates")} type="button">
+            {tf("updateBadge", { version: update.data.latestVersion ?? "" })}
+          </button>
+        )}
+        <SyncIndicator catalog={catalog} />
+        <button
+          className="btn btn-ghost btn-icon shortcuts-trigger"
+          aria-haspopup="dialog"
+          aria-label={t("keyboardShortcuts")}
+          title={t("keyboardShortcuts") + " (?)"}
+          onClick={() => setShortcutsOpen(true)}
+          type="button"
+        >
+          <Keyboard aria-hidden="true" />
+        </button>
+        <button
+          aria-keyshortcuts="Control+E"
+          aria-pressed={emmyOpen}
+          className="sync-pill assistant-trigger"
+          aria-label={t(emmyOpen ? "closeEmmy" : "openEmmy")}
+          onClick={toggleEmmy}
+          title={emmyOpen ? t("closeEmmy") : t("openEmmy")}
+          type="button"
+        >
+          <EmmyAvatar className="size-5" state={emmyOpen ? "listening" : "idle"} />
+          <span>Emmy AI</span>
+        </button>
+        {isDesktop() ? (
+          <div className="window-controls">
+            <button
+              aria-label={t("windowMinimize")}
+              className="window-button"
+              onClick={() => void desktopWindow.minimize()}
+              type="button"
+            >
+              <Minus aria-hidden="true" />
+            </button>
+            <button
+              aria-label={t("windowMaximize")}
+              className="window-button"
+              onClick={() => void desktopWindow.toggleMaximize()}
+              type="button"
+            >
+              <Square aria-hidden="true" className="size-3" />
+            </button>
+            <button
+              aria-label={t("windowClose")}
+              className="window-button window-button-close"
+              onClick={() => void desktopWindow.close()}
+              type="button"
+            >
+              <X aria-hidden="true" />
+            </button>
+          </div>
+        ) : null}
+      </div>
     </header>
   );
 }

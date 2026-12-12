@@ -31,6 +31,10 @@
       "sources": [
         "greenhouse"
       ],
+      "freshness": "open",
+      "companies": ["Acme"],
+      "postedWithinDays": 30,
+      "firstSeenAfter": "2026-07-28T00:00:00Z",
       "sort": "relevance",
       "limit": 40
     },
@@ -49,6 +53,8 @@
           "salaryPeriod": "year",
           "postedAt": "2026-07-29T12:00:00Z",
           "source": "greenhouse",
+          "status": "active",
+          "firstSeenAt": "2026-07-29T12:00:00Z",
           "attribution": "Greenhouse"
         }
       ],
@@ -79,7 +85,17 @@
       "salaryUsdYear": 135000,
       "sourceUrl": "https://example.com/jobs/42",
       "applyUrl": "https://example.com/jobs/42/apply",
-      "snapshotVersion": "1"
+      "snapshotVersion": "1",
+      "lifecycle": {
+        "status": "active",
+        "origin": "seed",
+        "firstSeenAt": "2026-07-29T12:00:00Z",
+        "lastSeenAt": null,
+        "closedAt": null,
+        "expiresAt": null,
+        "sourceSyncedAt": null,
+        "alsoPostedOn": []
+      }
     },
     "facets": {
       "skills": [

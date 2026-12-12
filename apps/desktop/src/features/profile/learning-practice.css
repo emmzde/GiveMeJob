@@ -1,0 +1,19 @@
+.learning-practice {
+  display: grid;
+  gap: 15px;
+  min-width: 0;
+  padding: 20px 22px;
+  font-size: var(--type-body);
+  overflow-wrap: anywhere;
+}
+.learning-practice header { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; }
+.learning-practice .select { width: auto; min-width: 0; max-width: 100%; text-overflow: ellipsis; }
+.learning-practice .muted { font-size: var(--type-meta); margin-bottom: 5px; }
+.learning-practice ol { max-width: 78ch; list-style: decimal; display: grid; gap: 8px; padding-left: 23px; margin-top: 12px; }
+.learning-practice li { padding-left: 4px; color: var(--text-secondary); }
+.learning-practice li::marker { color: var(--accent-text); font-weight: 620; }
+.learning-practice .btn { justify-self: start; white-space: normal; height: auto; padding-block: 8px; }
+@container workspace (max-width: 670px) {
+  .learning-practice { padding: 15px; }
+  .learning-practice .select { width: 100%; }
+}

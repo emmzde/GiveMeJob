@@ -1,11 +1,5 @@
 import { createSearchQuery } from "@/lib/catalog";
-import type {
-  EmploymentType,
-  RemoteMode,
-  SearchQuery,
-  SearchSort,
-  Seniority,
-} from "@/lib/catalog";
+import type { EmploymentType, Freshness, RemoteMode, SearchQuery, SearchSort, Seniority } from "@/lib/catalog";
 
 export interface SearchDraft {
   text: string;
@@ -16,8 +10,11 @@ export interface SearchDraft {
   employmentTypes: readonly EmploymentType[];
   salaryMinUsdYear: number | undefined;
   salaryKnownOnly: boolean;
+  companies: readonly string[];
   sources: readonly string[];
   sort: SearchSort;
+  freshness: Freshness;
+  postedWithinDays: number | undefined;
 }
 
 const emptySearchDraft: SearchDraft = {
@@ -29,11 +26,16 @@ const emptySearchDraft: SearchDraft = {
   employmentTypes: [],
   salaryMinUsdYear: undefined,
   salaryKnownOnly: false,
+  companies: [],
   sources: [],
   sort: "relevance",
+  freshness: "open",
+  postedWithinDays: undefined,
 };
 
 const emptyFilters: Omit<SearchDraft, "sort" | "text"> = {
+  freshness: "open",
+  postedWithinDays: undefined,
   skills: [],
   locations: [],
   remoteModes: [],
@@ -41,6 +43,7 @@ const emptyFilters: Omit<SearchDraft, "sort" | "text"> = {
   employmentTypes: [],
   salaryMinUsdYear: undefined,
   salaryKnownOnly: false,
+  companies: [],
   sources: [],
 };
 
@@ -51,9 +54,7 @@ function compareStrings(left: string, right: string): number {
 }
 
 function normalizeValues<T extends string>(values: readonly T[]): T[] {
-  return [...new Set(values.map((value) => value.trim()).filter(Boolean) as T[])].sort(
-    compareStrings,
-  );
+  return [...new Set(values.map((value) => value.trim()).filter(Boolean) as T[])].sort(compareStrings);
 }
 
 export function createSearchDraft(overrides: Partial<SearchDraft> = {}): SearchDraft {
@@ -75,7 +76,10 @@ export function searchDraftToQuery(draft: SearchDraft): SearchQuery {
     employmentTypes: normalizeValues(draft.employmentTypes),
     salaryMinUsdYear: draft.salaryMinUsdYear,
     salaryKnownOnly: draft.salaryKnownOnly,
+    companies: normalizeValues(draft.companies),
     sources: normalizeValues(draft.sources),
     sort: draft.sort,
+    freshness: draft.freshness,
+    ...(draft.postedWithinDays === undefined ? {} : { postedWithinDays: draft.postedWithinDays }),
   });
 }

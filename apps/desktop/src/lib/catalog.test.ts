@@ -19,6 +19,7 @@ import {
   jobIdSchema,
   jobSearchPageSchema,
   locationSuggestionsSchema,
+  openApplication,
   openOriginalJob,
   searchCursorSchema,
   searchFacetsSchema,
@@ -29,6 +30,18 @@ import {
 import type { TauriAdapter } from "@/lib/tauri/adapter";
 
 describe("catalog IPC boundary", () => {
+  it("resolves the application on the desktop using only the trusted job ID", async () => {
+    const calls: Array<[string, Record<string, unknown> | undefined]> = [];
+    const adapter: TauriAdapter = {
+      isAvailable: () => true,
+      listen: async () => () => undefined,
+      invoke: async (command, args) => { calls.push([command, args]); return null; },
+    };
+    const api = createCatalogApi(adapter);
+    await api.openApplication(jobIdSchema.parse("71"));
+    expect(calls).toEqual([["open_application", { jobId: "71" }]]);
+  });
+
   it("routes IPC through an injectable adapter and validates its response", async () => {
     const calls: Array<{ command: string; args: Record<string, unknown> | undefined }> = [];
     const adapter: TauriAdapter = {
@@ -107,6 +120,7 @@ describe("catalog IPC boundary", () => {
     const id = jobIdSchema.parse("1");
     await expect(getLocalJob(id)).rejects.toEqual({ code: "catalog_missing" });
     await expect(openOriginalJob(id)).rejects.toEqual({ code: "catalog_missing" });
+    await expect(openApplication(id)).rejects.toEqual({ code: "catalog_missing" });
   });
 
   it("creates a normalized typed search query with an optional bounded cursor", () => {

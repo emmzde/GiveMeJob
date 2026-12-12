@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { resetAppUiStore, useAppUiStore } from "@/app/store/appUiStore";
 import { createAppQueryClient } from "@/app/queryClient";
 import { Feed } from "@/features/feed/components/Feed";
+import { jobText } from "@/features/sync/presentation";
 import { jobIdSchema, searchCursorSchema } from "@/lib/catalog";
 import type { JobSummary } from "@/lib/catalog";
 import { t } from "@/lib/i18n";
@@ -30,6 +31,7 @@ function job(index: number, overrides: Partial<JobSummary> = {}): JobSummary {
 }
 
 const defaultProps: ComponentProps<typeof Feed> = {
+  active: true,
   canLoadNextPage: false,
   errorMessage: null,
   isCatalogReady: true,
@@ -59,11 +61,8 @@ describe("Feed", () => {
 
     fireEvent.keyDown(window, { key: "j" });
     expect(useAppUiStore.getState().selectedId).toBe(jobs[1]!.id);
-    expect(screen.getByRole("button", { name: /Job 2/ })).toHaveAttribute(
-      "aria-current",
-      "true",
-    );
-    expect(screen.getByRole("button", { name: /Job 2/ })).toHaveAttribute("data-selected", "true");
+    expect(screen.getByRole("button", { name: /Job 2/ })).toHaveAttribute("aria-current", "true");
+    expect(screen.getByRole("button", { name: /Job 2/ })).toHaveAttribute("data-compared", "false");
     expect(screen.getByRole("button", { name: /Job 2/ })).toHaveAttribute("tabindex", "0");
     expect(screen.getByRole("button", { name: /Job 1/ })).toHaveAttribute("tabindex", "-1");
 
@@ -89,7 +88,7 @@ describe("Feed", () => {
   });
 
   it("scrolls a virtual row into view after j/k", () => {
-    const jobs = Array.from({ length: 51 }, (_, index) => job(index));
+    const jobs = Array.from({ length: 81 }, (_, index) => job(index));
     useAppUiStore.getState().selectJob(jobs[39]!.id);
     const scrollSpy = vi.spyOn(HTMLElement.prototype, "scrollTo");
     renderFeed({ jobs });
@@ -101,7 +100,7 @@ describe("Feed", () => {
     scrollSpy.mockRestore();
   });
 
-  it("renders localized work mode, seniority, posted date, and salary metadata", () => {
+  it("renders localized work mode, posted date, and salary metadata", () => {
     renderFeed({
       jobs: [
         job(0, {
@@ -117,25 +116,45 @@ describe("Feed", () => {
     });
 
     expect(screen.getByText(t("remoteModeRemote"))).toBeInTheDocument();
-    expect(screen.getByText(t("senioritySenior"))).toBeInTheDocument();
+
     const jobButton = screen.getByRole("button", { name: /Job 1/ });
     expect(jobButton).toHaveTextContent("120 000–150 000 USD/год");
-    expect(jobButton).toHaveTextContent(`${t("posted")} 30 июл. 2026`);
+    expect(jobButton.querySelector(".job-row-posted")).toHaveAttribute("title", expect.stringContaining("2026"));
   });
 
-  it("uses measured virtual rows for accumulated results", async () => {
-    const heightSpy = vi
-      .spyOn(HTMLElement.prototype, "offsetHeight", "get")
-      .mockReturnValue(640);
-    const widthSpy = vi
-      .spyOn(HTMLElement.prototype, "offsetWidth", "get")
-      .mockReturnValue(520);
-    renderFeed({ jobs: Array.from({ length: 51 }, (_, index) => job(index)) });
+  it("keeps source credit and stale state visible without implying a publication date", () => {
+    renderFeed({ jobs: [
+      job(0, { source: "jobicy", status: "stale", firstSeenAt: "2026-07-29T20:30:03Z" }),
+      job(1, { source: "greenhouse", status: "closed" }),
+    ] });
+    const row = screen.getByRole("button", { name: /Job 1/ });
+    expect(row).toHaveTextContent("Jobicy");
+    expect(row.querySelector(".job-row-availability")).toHaveTextContent(jobText("stale"));
+    expect(row.querySelector(".job-row-posted")).toHaveAttribute("title", expect.stringContaining(jobText("noDate")));
+    expect(screen.getByRole("button", { name: /Job 2/ }).querySelector(".job-row-availability"))
+      .toHaveTextContent(jobText("closed"));
+  });
+
+  it("does not mark a future publication as new or as one minute old", () => {
+    const postedAt = new Date(Date.now() + 36 * 3_600_000).toISOString();
+    renderFeed({ jobs: [job(0, { source: "himalayas", status: "active", postedAt })] });
+    const row = screen.getByRole("button", { name: /Job 1/ });
+    expect(row.querySelector(".job-new")).toBeNull();
+    expect(row.querySelector(".job-row-posted .dot-good")).toBeNull();
+    expect(row.querySelector(".job-row-posted")).not.toHaveTextContent(/^1 мин/);
+    expect(row.querySelector("button")).toBeNull();
+    expect(screen.getByRole("button", { name: "Himalayas" })).toHaveAttribute("type", "button");
+  });
+
+  it("uses virtual rows for accumulated results", async () => {
+    const heightSpy = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(640);
+    const widthSpy = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(520);
+    renderFeed({ jobs: Array.from({ length: 81 }, (_, index) => job(index)) });
 
     const virtualFeed = document.querySelector('[data-virtualized="true"]');
     expect(virtualFeed).not.toBeNull();
     await waitFor(() => expect(document.querySelectorAll("[data-job-id]").length).toBeGreaterThan(0));
-    expect(document.querySelectorAll("[data-job-id]").length).toBeLessThan(51);
+    expect(document.querySelectorAll("[data-job-id]").length).toBeLessThan(81);
     const measuredRow = virtualFeed?.querySelector<HTMLElement>("[data-index]");
     expect(measuredRow).not.toBeNull();
     expect(measuredRow?.style.height).toBe("");
@@ -143,17 +162,21 @@ describe("Feed", () => {
     widthSpy.mockRestore();
   });
 
+  it("starts virtualization on the first full page to preserve the scroll position at page two", () => {
+    renderFeed({
+      jobs: Array.from({ length: 40 }, (_, i) => job(i)),
+      nextCursor: searchCursorSchema.parse("page-two"),
+    });
+    expect(document.querySelector('[data-virtualized="true"]')).toBeInTheDocument();
+  });
+
   it("requests the next cursor near the end of the virtual range", async () => {
-    const heightSpy = vi
-      .spyOn(HTMLElement.prototype, "offsetHeight", "get")
-      .mockReturnValue(640);
-    const widthSpy = vi
-      .spyOn(HTMLElement.prototype, "offsetWidth", "get")
-      .mockReturnValue(520);
+    const heightSpy = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(640);
+    const widthSpy = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(520);
     const onLoadMore = vi.fn();
     renderFeed({
       canLoadNextPage: true,
-      jobs: Array.from({ length: 51 }, (_, index) => job(index)),
+      jobs: Array.from({ length: 81 }, (_, index) => job(index)),
       nextCursor: searchCursorSchema.parse("virtual-page-2"),
       onLoadMore,
     });
@@ -191,7 +214,7 @@ describe("Feed", () => {
       </QueryClientProvider>,
     );
 
-    expect(screen.getAllByTestId("next-page-skeleton")).toHaveLength(3);
+    expect(screen.getByTestId("feed-skeleton").children).toHaveLength(3);
     fireEvent.scroll(screen.getByRole("region", { name: t("searchResults") }));
     expect(onLoadMore).toHaveBeenCalledTimes(1);
   });

@@ -11,9 +11,7 @@ const frontendSources = import.meta.glob<string>("../**/*.{css,ts,tsx}", {
 
 describe("CSS custom properties", () => {
   it("defines every custom property referenced by the frontend", () => {
-    const definitions = new Set(
-      [...tokenCss.matchAll(/(--[a-z0-9-]+)\s*:/gi)].map((match) => match[1]),
-    );
+    const definitions = new Set([...(tokenCss + indexCss).matchAll(/(--[a-z0-9-]+)\s*:/gi)].map((match) => match[1]));
     const undefinedReferences: string[] = [];
 
     for (const [file, source] of Object.entries(frontendSources)) {
@@ -43,7 +41,7 @@ describe("CSS custom properties", () => {
   });
 
   it("keeps secondary and placeholder text at WCAG AA contrast in both themes", () => {
-    const darkStart = tokenCss.indexOf('[data-theme="dark"]');
+    const darkStart = tokenCss.lastIndexOf('[data-theme="dark"]');
     const lightTokens = tokenCss.slice(0, darkStart);
     const darkTokens = tokenCss.slice(darkStart);
 
@@ -51,24 +49,24 @@ describe("CSS custom properties", () => {
       ["light", lightTokens],
       ["dark", darkTokens],
     ] as const) {
-      const backgrounds = [readHexToken(source, "--bg"), readHexToken(source, "--bg-secondary")];
-      for (const foreground of [
-        readHexToken(source, "--text-secondary"),
-        readHexToken(source, "--text-placeholder"),
-      ]) {
+      const backgrounds = [readHexToken(source, "--bg"), readHexToken(source, "--surface-2")];
+      for (const foreground of [readHexToken(source, "--text-secondary"), readHexToken(source, "--text-placeholder")]) {
         for (const background of backgrounds) {
-          expect(contrastRatio(foreground, background), `${theme}: ${foreground} on ${background}`).toBeGreaterThanOrEqual(4.5);
+          expect(
+            contrastRatio(foreground, background),
+            `${theme}: ${foreground} on ${background}`,
+          ).toBeGreaterThanOrEqual(4.5);
         }
       }
     }
   });
 
   it("collapses transitions and animation in reduced-motion mode", () => {
-    expect(tokenCss).toContain("@media (prefers-reduced-motion: reduce)");
-    expect(tokenCss).toContain("scroll-behavior: auto !important");
-    expect(tokenCss).toContain("transition-duration: 1ms !important");
-    expect(tokenCss).toContain("animation-duration: 1ms !important");
-    expect(tokenCss).toContain("animation-iteration-count: 1 !important");
+    expect(indexCss).toContain("@media (prefers-reduced-motion: reduce)");
+    expect(indexCss).toContain("scroll-behavior: auto !important");
+    expect(indexCss).toContain("transition-duration: 1ms !important");
+    expect(indexCss).toContain("animation-duration: 1ms !important");
+    expect(indexCss).toContain("animation-iteration-count: 1 !important");
   });
 });
 
@@ -85,9 +83,7 @@ function relativeLuminance(hex: string): number {
     ?.map((channel) => Number.parseInt(channel, 16) / 255);
   if (!channels || channels.length !== 3) throw new Error(`Invalid color ${hex}`);
   const [red = 0, green = 0, blue = 0] = channels.map((channel) =>
-    channel <= 0.04045
-      ? channel / 12.92
-      : ((channel + 0.055) / 1.055) ** 2.4,
+    channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4,
   );
   return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
 }

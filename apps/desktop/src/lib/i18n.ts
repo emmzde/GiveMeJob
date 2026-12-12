@@ -1,4 +1,5 @@
 import productConfig from "../../../../config/product.json";
+import { v2En, v2Ru } from "@/lib/messages";
 
 const messages = {
   ru: {
@@ -27,7 +28,7 @@ const messages = {
     current: "Текущая",
     commandPalette: "Палитра команд",
     openCommandPalette: "Открыть палитру команд",
-    commandSearch: "Найти команду",
+    commandSearch: "Поиск вакансий, откликов и команд…",
     commandEmpty: "Команды не найдены",
     commandActions: "Действия",
     focusSearch: "Перейти к поиску",
@@ -154,6 +155,7 @@ const messages = {
     note: "Примечание",
     closeDetails: "Закрыть карточку",
     openOriginal: "Открыть оригинал",
+    applyAtSource: "К отклику",
     openingOriginal: "Открываем…",
     originalLinkDescription: "Откроется в системном браузере.",
     originalOpenError: "Не удалось открыть оригинал. Локальная карточка остаётся доступной.",
@@ -170,7 +172,7 @@ const messages = {
     commandPlaceholder: "Вакансии, команды или настройки…",
     catalogOfflineStatus: "Локальный каталог",
     profileTitle: "Профиль поиска",
-    profilePrivacy: "Профиль хранится локально и не отправляется в сеть.",
+    profilePrivacy: "Профиль хранится на этом устройстве.",
     profileEmpty: "Профиль пока не заполнен",
     profileEmptyHint: "Добавьте роли, навыки и предпочтения, чтобы видеть локальное объяснимое совпадение.",
     createProfile: "Создать профиль",
@@ -191,7 +193,7 @@ const messages = {
     profileInvalid: "Проверьте заполненные поля профиля.",
     profileRetry: "Повторить загрузку",
     profileRolesError: "Добавьте не больше пяти уникальных ролей до 100 символов.",
-    profileSkillsError: "Выберите не больше 50 уникальных навыков из каталога.",
+    profileSkillsError: "Выберите не больше 80 уникальных навыков.",
     profileSeniorityError: "Выберите грейд из списка.",
     profileCountryError: "Название страны должно быть короче 100 символов.",
     profileCityError: "Название города должно быть короче 100 символов.",
@@ -200,8 +202,9 @@ const messages = {
     profileNoValue: "Не указано",
     settingsTitle: "Настройки",
     settingsGroupEmmy: "Emmy и ИИ",
-    settingsEmmyBuiltInHint: "Сейчас Emmy работает на встроенных моделях. Подключите свой API, чтобы выбрать модель и не зависеть от лимитов.",
-    settingsEmmyBuiltIn: "Встроенные модели",
+    settingsEmmyBuiltInHint:
+      "Emmy использует подключённых провайдеров. Для конкретной модели настройте собственное подключение.",
+    settingsEmmyBuiltIn: "Провайдеры подключены",
     settingsEmmyOffHint: "Укажите адрес API и модель — и Emmy начнёт отвечать.",
     settingsEmmyOnHint: "Отвечает через",
     settingsPresets: "Быстрая настройка",
@@ -215,7 +218,8 @@ const messages = {
     catalogVersion: "Версия каталога",
     catalogSnapshotDate: "Дата среза",
     emmyOfflineTitle: "Emmy спит без подключения",
-    emmyOfflineDescription: "Добавьте хотя бы один API-ключ в настройках. Каталог, профиль и избранное продолжат работать без сети.",
+    emmyOfflineDescription:
+      "Добавьте хотя бы один API-ключ в настройках. Каталог, профиль и избранное продолжат работать без сети.",
     emmyInputPlaceholder: "Спросите Emmy о чём угодно…",
     emmyOfflineInputPlaceholder: "Сначала подключите AI-провайдера",
     closeEmmy: "Закрыть Emmy",
@@ -245,9 +249,11 @@ const messages = {
     emmyPanelLabel: "Панель Emmy",
     emmyUnavailable: "AI-провайдер не настроен",
     emmyCredentials: "API для Emmy",
-    emmyCredentialsDescription: "Подключите любой AI API с OpenAI-совместимым интерфейсом. Адрес и модель задаются вручную, ключ хранится только в Windows Credential Manager.",
+    emmyCredentialsDescription:
+      "Подключите любой AI API с OpenAI-совместимым интерфейсом. Адрес и модель задаются вручную, ключ хранится только в Windows Credential Manager.",
     emmyCustomApiTitle: "Универсальное подключение",
-    emmyCustomApiDescription: "Работает с облачными API, локальными моделями, Ollama, LM Studio и другими совместимыми серверами.",
+    emmyCustomApiDescription:
+      "Работает с облачными API, локальными моделями, Ollama, LM Studio и другими совместимыми серверами.",
     emmyCustomApiNotConfigured: "Не подключено",
     emmyBaseUrl: "Base URL",
     emmyModel: "Модель",
@@ -259,10 +265,10 @@ const messages = {
     emmyUpdateApi: "Сохранить изменения",
     emmyRemoveApi: "Удалить подключение",
     emmyByokConfigured: "Ваш ключ хранится в Windows Credential Manager",
-    emmyDemoAvailable: "Доступен встроенный demo-ключ release-сборки",
+    emmyDemoAvailable: "Укажите собственный API-ключ",
     emmyProviderNotConfigured: "Ключ не настроен",
     emmyPrimaryProvider: "Основной",
-    emmyOpenRouterCascade: "8 бесплатных моделей с последовательным переключением",
+    emmyOpenRouterCascade: "Последовательный выбор доступных моделей OpenRouter",
     emmyConfigured: "Подключён",
     emmyKeyPlaceholder: "Вставьте новый API-ключ",
     emmySavingKey: "Сохраняем…",
@@ -310,10 +316,10 @@ const messages = {
     emmyConfirmationDone: "Изменение подтверждено",
     emmyConfirmationCancelled: "Изменение отменено",
     emmyErrorRateLimit: "Провайдер временно исчерпал квоту. Emmy попробовала следующий.",
-    emmyErrorTimeout: "Провайдер не ответил вовремя.",
-    emmyErrorTransport: "Не удалось связаться с AI-провайдером.",
+    emmyErrorTimeout: "Провайдер не ответил вовремя. Повторите запрос позже или выберите другую модель.",
+    emmyErrorTransport: "Нет связи с провайдером. Проверьте адрес и доступность сервера в настройках Emmy.",
     emmyErrorSchema: "Провайдер вернул ответ неверного формата.",
-    emmyErrorUnavailable: "Сейчас недоступны все настроенные AI-провайдеры. Локальные функции продолжают работать.",
+    emmyErrorUnavailable: "Нет доступной модели. Проверьте ключ, лимиты и модель в настройках Emmy. Локальные функции работают.",
     emmyErrorToolLimit: "Emmy остановила цепочку после четырёх действий.",
     emmyErrorInvalidRequest: "Сообщение не прошло локальную проверку.",
     emmyErrorLocal: "Локальная операция Emmy не завершилась.",
@@ -369,9 +375,11 @@ const messages = {
   },
 } as const;
 
-export type MessageKey = keyof (typeof messages)["ru"];
+const ruMessages = { ...messages.ru, ...v2Ru };
 
-const englishMessages = {
+export type MessageKey = keyof typeof ruMessages;
+
+const englishV1Messages = {
   jobs: "Jobs",
   shortlist: "Shortlist",
   profile: "Profile",
@@ -397,7 +405,7 @@ const englishMessages = {
   current: "Current",
   commandPalette: "Command palette",
   openCommandPalette: "Open command palette",
-  commandSearch: "Search commands",
+  commandSearch: "Search jobs, applications and commands…",
   commandEmpty: "No commands found",
   commandActions: "Actions",
   focusSearch: "Focus search",
@@ -524,6 +532,7 @@ const englishMessages = {
   note: "Note",
   closeDetails: "Close details",
   openOriginal: "Open original",
+  applyAtSource: "Apply on site",
   openingOriginal: "Opening",
   originalLinkDescription: "The original job page opens in your browser",
   originalOpenError: "Could not open the original job",
@@ -570,8 +579,8 @@ const englishMessages = {
   profileNoValue: "Not specified",
   settingsTitle: "Settings",
   settingsGroupEmmy: "Emmy & AI",
-  settingsEmmyBuiltInHint: "Emmy is running on built-in models. Connect your own API to pick the model and avoid shared limits.",
-  settingsEmmyBuiltIn: "Built-in models",
+  settingsEmmyBuiltInHint: "Emmy uses configured providers. Set up a custom connection to choose a specific model.",
+  settingsEmmyBuiltIn: "Providers connected",
   settingsEmmyOffHint: "Add an API address and model and Emmy will start answering.",
   settingsEmmyOnHint: "Answers via",
   settingsPresets: "Quick setup",
@@ -615,7 +624,8 @@ const englishMessages = {
   emmyPanelLabel: "Emmy AI assistant",
   emmyUnavailable: "Emmy is unavailable",
   emmyCredentials: "Emmy API",
-  emmyCredentialsDescription: "Connect any AI API with an OpenAI-compatible interface. Set the address and model manually; the key stays in Windows Credential Manager.",
+  emmyCredentialsDescription:
+    "Connect any AI API with an OpenAI-compatible interface. Set the address and model manually; the key stays in Windows Credential Manager.",
   emmyCustomApiTitle: "Universal connection",
   emmyCustomApiDescription: "Works with cloud APIs, local models, Ollama, LM Studio, and other compatible servers.",
   emmyCustomApiNotConfigured: "Not connected",
@@ -629,10 +639,10 @@ const englishMessages = {
   emmyUpdateApi: "Save changes",
   emmyRemoveApi: "Remove connection",
   emmyByokConfigured: "Personal key configured",
-  emmyDemoAvailable: "Demo access available",
+  emmyDemoAvailable: "Enter your own API key",
   emmyProviderNotConfigured: "Key not configured",
   emmyPrimaryProvider: "Primary",
-  emmyOpenRouterCascade: "8 free models with sequential fallback",
+  emmyOpenRouterCascade: "Tries available OpenRouter models one at a time",
   emmyConfigured: "Connected",
   emmyKeyPlaceholder: "Paste a new API key",
   emmySavingKey: "Saving",
@@ -680,10 +690,10 @@ const englishMessages = {
   emmyConfirmationDone: "Done",
   emmyConfirmationCancelled: "Cancelled",
   emmyErrorRateLimit: "The AI provider rate limit was reached.",
-  emmyErrorTimeout: "The AI provider took too long to respond.",
-  emmyErrorTransport: "Could not connect to the AI provider.",
+  emmyErrorTimeout: "The provider timed out. Retry later or choose another model.",
+  emmyErrorTransport: "Could not connect. Check the server address and availability in Emmy settings.",
   emmyErrorSchema: "The AI provider returned an invalid response.",
-  emmyErrorUnavailable: "All AI providers are currently unavailable.",
+  emmyErrorUnavailable: "No model is available. Check your key, quota and model in Emmy settings. Local tools still work.",
   emmyErrorToolLimit: "Emmy reached the tool-call limit.",
   emmyErrorInvalidRequest: "Emmy could not understand this request.",
   emmyErrorLocal: "A local Emmy tool failed.",
@@ -692,11 +702,11 @@ const englishMessages = {
   selectedMany: "selected",
   salaryFrom: "from",
   salaryTo: "to",
-  salaryPerDay: "per day",
-  salaryPerHour: "per hour",
-  salaryPerMonth: "per month",
-  salaryPerWeek: "per week",
-  salaryPerYear: "per year",
+  salaryPerDay: "/day",
+  salaryPerHour: "/hr",
+  salaryPerMonth: "/mo",
+  salaryPerWeek: "/wk",
+  salaryPerYear: "/yr",
   catalogWindowsOnly: "Available in the Windows application",
   saveToShortlist: "Save to shortlist",
   removeFromShortlist: "Remove from shortlist",
@@ -736,7 +746,9 @@ const englishMessages = {
   matchReasonLocationMismatch: "The location or work mode does not match",
   matchReasonSalaryMeets: "The salary meets your stated minimum",
   matchReasonSalaryBelow: "The salary is below your stated minimum",
-} satisfies Record<MessageKey, string>;
+} satisfies Record<keyof (typeof messages)["ru"], string>;
+
+const englishMessages: Record<MessageKey, string> = { ...englishV1Messages, ...v2En };
 
 export type AppLocale = "ru" | "en";
 
@@ -760,5 +772,10 @@ export function getActiveLocale(): AppLocale {
 }
 
 export function t(key: MessageKey, locale: AppLocale = activeLocale): string {
-  return locale === "en" ? englishMessages[key] : messages.ru[key];
+  return locale === "en" ? englishMessages[key] : ruMessages[key];
+}
+
+/** Translates and fills `{name}` placeholders. */
+export function tf(key: MessageKey, values: Record<string, string | number>, locale: AppLocale = activeLocale): string {
+  return t(key, locale).replace(/\{(\w+)\}/g, (match, name: string) => (name in values ? String(values[name]) : match));
 }

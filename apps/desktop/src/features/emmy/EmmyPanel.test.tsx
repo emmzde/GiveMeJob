@@ -57,7 +57,7 @@ describe("EmmyPanel vertical", () => {
     vi.spyOn(emmyApi, "getConfiguration").mockResolvedValue({
       available: true,
       customApi: null,
-      providers: ["groq", "gemini", "openrouter", "cerebras"].map((provider) => ({
+      providers: ["groq", "gemini", "openrouter", "cerebras", "anthropic"].map((provider) => ({
         provider: provider as "groq" | "gemini" | "openrouter" | "cerebras",
         configured: provider === "cerebras",
         byokConfigured: provider === "cerebras",
@@ -95,7 +95,7 @@ describe("EmmyPanel vertical", () => {
     vi.spyOn(emmyApi, "getConfiguration").mockResolvedValue({
       available: true,
       customApi: null,
-      providers: ["groq", "gemini", "openrouter", "cerebras"].map((provider) => ({
+      providers: ["groq", "gemini", "openrouter", "cerebras", "anthropic"].map((provider) => ({
         provider: provider as "groq" | "gemini" | "openrouter" | "cerebras",
         configured: provider === "groq",
         byokConfigured: provider === "groq",
@@ -143,7 +143,7 @@ describe("EmmyPanel vertical", () => {
     vi.spyOn(emmyApi, "getConfiguration").mockResolvedValue({
       available: true,
       customApi: null,
-      providers: ["groq", "gemini", "openrouter", "cerebras"].map((provider) => ({
+      providers: ["groq", "gemini", "openrouter", "cerebras", "anthropic"].map((provider) => ({
         provider: provider as "groq" | "gemini" | "openrouter" | "cerebras",
         configured: provider === "groq",
         byokConfigured: provider === "groq",
@@ -180,5 +180,54 @@ describe("EmmyPanel vertical", () => {
     fireEvent.change(composer, { target: { value: userMessage.content.text } });
     fireEvent.keyDown(composer, { key: "Enter" });
     await waitFor(() => expect(send).toHaveBeenCalledWith({ text: userMessage.content.text }));
+  });
+
+  it("keeps drafts separate across history, panel remounts and editable starter prompts", async () => {
+    vi.spyOn(emmyApi, "getConfiguration").mockResolvedValue({
+      available: true,
+      customApi: null,
+      providers: ["groq", "gemini", "openrouter", "cerebras", "anthropic"].map((provider) => ({
+        provider: provider as "groq" | "gemini" | "openrouter" | "cerebras",
+        configured: provider === "groq",
+        byokConfigured: provider === "groq",
+        demoAvailable: false,
+      })),
+    });
+    const records = ["Design", "Mobile", "Remote", "Rust"].map((title, index) => ({
+      ...storedConversation.conversation,
+      title,
+      id: String(index + 1).repeat(32),
+    }));
+    vi.spyOn(emmyApi, "listConversations").mockResolvedValue(records);
+    vi.spyOn(emmyApi, "loadConversation").mockResolvedValue(storedConversation);
+    vi.spyOn(emmyApi, "watchState").mockResolvedValue(() => undefined);
+    const send = vi.spyOn(emmyApi, "sendMessage");
+    const client = createAppQueryClient();
+    const panel = () => render(
+      <QueryClientProvider client={client}>
+        <EmmyPanel onClose={() => undefined} />
+      </QueryClientProvider>,
+    );
+    const original = panel();
+    const composer = () => screen.getByRole("textbox", { name: t("emmyInputPlaceholder") });
+    fireEvent.click(await screen.findByRole("button", { name: t("emmyPromptFind") }));
+    expect(composer()).toHaveValue(t("emmyPromptSearchText"));
+    expect(send).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: t("emmyHistory") }));
+    const filter = await screen.findByRole("searchbox", { name: t("emmyFindChat") });
+    fireEvent.change(filter, { target: { value: "RuSt" } });
+    expect(screen.queryByRole("button", { name: /Mobile/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Rust/ }));
+    await screen.findByText(assistantMessage.content.text);
+    expect(composer()).toHaveValue("");
+    fireEvent.change(composer(), { target: { value: "Уточнить требования" } });
+    original.unmount();
+    panel();
+    await screen.findByText(assistantMessage.content.text);
+    expect(composer()).toHaveValue("Уточнить требования");
+    fireEvent.click(screen.getByRole("button", { name: t("emmyNewConversation") }));
+    expect(composer()).toHaveValue(t("emmyPromptSearchText"));
+    expect(send).not.toHaveBeenCalled();
   });
 });

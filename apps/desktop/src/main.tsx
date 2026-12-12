@@ -7,21 +7,23 @@ import { AppErrorBoundary } from "@/app/AppErrorBoundary";
 import { appQueryClient } from "@/app/queryClient";
 import { useAppUiStore } from "@/app/store/appUiStore";
 import { applyDocumentTheme, resolveTheme } from "@/app/theme";
-import "@fontsource-variable/inter/opsz.css";
+// Bundle both weight and optical-size axes for the Latin and Cyrillic UI.
+import "@fontsource-variable/inter/standard.css";
 import "@fontsource-variable/jetbrains-mono";
 import "@/styles/index.css";
-import "@/styles/oled.css";
+import "@/styles/workspace.css";
+import "@/styles/shell.css";
+import "@/styles/commands.css";
+import "@/styles/jobs.css";
+import "@/styles/assistant.css";
 import "@/styles/emmy-mascot.css";
+import "@/styles/oled.css";
 import "@/styles/motion.css";
-import "@/styles/settings.css";
-import "@/styles/crisp.css";
+import "@/styles/navigation-motion.css";
 
 applyDocumentTheme(
   document.documentElement,
-  resolveTheme(
-    useAppUiStore.getState().theme,
-    window.matchMedia("(prefers-color-scheme: dark)").matches,
-  ),
+  resolveTheme(useAppUiStore.getState().theme, window.matchMedia("(prefers-color-scheme: dark)").matches),
 );
 
 const appRoot = document.getElementById("root");

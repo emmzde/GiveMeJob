@@ -1,40 +1,38 @@
 import { Slot } from "@radix-ui/react-slot";
-import { cva, type VariantProps } from "class-variance-authority";
 import { forwardRef } from "react";
 import type { ButtonHTMLAttributes } from "react";
 
 import { cn } from "@/lib/utils";
 
-const buttonVariants = cva(
-  "inline-flex h-9 items-center justify-center gap-2 rounded-full px-4 text-[13px] font-medium transition-[transform,background-color,border-color,color,box-shadow,opacity] duration-300 ease-[var(--ease)] active:scale-[0.975] focus-visible:outline-2 focus-visible:outline-[var(--focus)] focus-visible:outline-offset-2 disabled:pointer-events-none disabled:opacity-50 disabled:active:scale-100",
-  {
-    variants: {
-      variant: {
-        default: "bg-[var(--text)] text-[var(--bg)] hover:opacity-90",
-        accent: "bg-[var(--text)] text-[var(--bg)] hover:opacity-90",
-        ghost: "bg-transparent text-[var(--text)] hover:bg-[var(--bg-hover)]",
-        outline:
-          "border border-[var(--line-strong)] bg-transparent text-[var(--text)] hover:border-[var(--text-tertiary)] hover:bg-[var(--bg-hover)]",
-      },
-    },
-    defaultVariants: {
-      variant: "default",
-    },
-  },
-);
+type ButtonVariant = "default" | "primary" | "ghost" | "danger" | "emmy";
+type ButtonSize = "sm" | "md" | "lg";
 
-type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> &
-  VariantProps<typeof buttonVariants> & {
-    asChild?: boolean;
-  };
+type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
+  asChild?: boolean;
+  variant?: ButtonVariant;
+  size?: ButtonSize;
+  icon?: boolean;
+};
 
-const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button(
-  { asChild = false, className, variant, ...props },
+const variantClass: Record<ButtonVariant, string | undefined> = {
+  default: undefined,
+  primary: "btn-primary",
+  ghost: "btn-ghost",
+  danger: "btn-danger",
+  emmy: "btn-emmy",
+};
+
+export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button(
+  { asChild = false, className, variant = "default", size = "md", icon = false, type, ...props },
   ref,
 ) {
   const Component = asChild ? Slot : "button";
-
-  return <Component className={cn(buttonVariants({ variant }), className)} ref={ref} {...props} />;
+  return (
+    <Component
+      className={cn("btn", variantClass[variant], size === "sm" && "btn-sm", size === "lg" && "btn-lg", icon && "btn-icon", className)}
+      ref={ref}
+      type={asChild ? undefined : (type ?? "button")}
+      {...props}
+    />
+  );
 });
-
-export { Button };

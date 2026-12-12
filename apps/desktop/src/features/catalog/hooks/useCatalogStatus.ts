@@ -1,11 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect } from "react";
 
-import {
-  getCatalogStatus,
-  recoverLocalCatalog,
-  watchCatalogStatus,
-} from "@/lib/catalog";
+import { getCatalogStatus, recoverLocalCatalog, watchCatalogStatus } from "@/lib/catalog";
 import type { CatalogStatus } from "@/lib/catalog";
 
 const catalogStatusQueryKey = ["catalog", "status"] as const;
@@ -48,7 +44,18 @@ export function useCatalogStatus() {
     let unlisten: (() => void) | undefined;
 
     void watchCatalogStatus((status) => {
-      if (active) queryClient.setQueryData(catalogStatusQueryKey, status);
+      if (!active) return;
+      queryClient.setQueryData(catalogStatusQueryKey, status);
+      if (status.state === "ready") {
+        for (const queryKey of [
+          ["career"],
+          ["system", "sources"],
+          ["system", "sync-status"],
+          ["workspace", "applications"],
+          ["system", "backups"],
+        ])
+          void queryClient.invalidateQueries({ queryKey });
+      }
     })
       .then((stopWatching) => {
         if (active) {

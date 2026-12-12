@@ -13,7 +13,7 @@ import type { TauriAdapter } from "@/lib/tauri/adapter";
 const configuration = {
   available: true,
   customApi: null,
-  providers: (["groq", "gemini", "openrouter", "cerebras"] as const).map((provider) => ({
+  providers: (["groq", "gemini", "openrouter", "cerebras", "anthropic"] as const).map((provider) => ({
     provider,
     configured: provider === "groq",
     byokConfigured: provider === "groq",
@@ -30,12 +30,11 @@ function adapterReturning(value: unknown): TauriAdapter {
 }
 
 describe("Emmy strict contracts", () => {
-  it("keeps the four-provider configuration closed without key material", () => {
+  it("keeps the five-provider configuration closed without key material", () => {
     expect(emmyConfigurationSchema.parse(configuration)).toEqual(configuration);
-    expect(emmyProviderSchema.options).toEqual(["groq", "gemini", "openrouter", "cerebras", "custom"]);
+    expect(emmyProviderSchema.options).toEqual(["groq", "gemini", "openrouter", "cerebras", "anthropic", "custom"]);
     expect(JSON.stringify(configuration)).not.toContain("apiKey");
-    expect(emmyConfigurationSchema.safeParse({ ...configuration, apiKey: "not-allowed" }).success)
-      .toBe(false);
+    expect(emmyConfigurationSchema.safeParse({ ...configuration, apiKey: "not-allowed" }).success).toBe(false);
   });
 
   it("accepts only the five local tools and strict arguments", () => {
@@ -48,10 +47,12 @@ describe("Emmy strict contracts", () => {
     ];
     for (const call of valid) expect(emmyToolCallSchema.safeParse(call).success).toBe(true);
     expect(emmyToolCallSchema.safeParse({ name: "browse_web", args: {} }).success).toBe(false);
-    expect(emmyToolCallSchema.safeParse({
-      name: "get_job",
-      args: { jobId: "1", url: "https://example.com" },
-    }).success).toBe(false);
+    expect(
+      emmyToolCallSchema.safeParse({
+        name: "get_job",
+        args: { jobId: "1", url: "https://example.com" },
+      }).success,
+    ).toBe(false);
   });
 
   it("rejects duplicate cards, active-loop final states, and unknown response fields", () => {
@@ -66,18 +67,24 @@ describe("Emmy strict contracts", () => {
       },
     };
     expect(emmyModelOutputSchema.safeParse(valid).success).toBe(true);
-    expect(emmyModelOutputSchema.safeParse({
-      ...valid,
-      payload: { ...valid.payload, jobCards: ["1", "1"] },
-    }).success).toBe(false);
-    expect(emmyModelOutputSchema.safeParse({
-      ...valid,
-      payload: { ...valid.payload, mascotState: "searching" },
-    }).success).toBe(false);
-    expect(emmyModelOutputSchema.safeParse({
-      ...valid,
-      payload: { ...valid.payload, rawProviderResponse: "forbidden" },
-    }).success).toBe(false);
+    expect(
+      emmyModelOutputSchema.safeParse({
+        ...valid,
+        payload: { ...valid.payload, jobCards: ["1", "1"] },
+      }).success,
+    ).toBe(false);
+    expect(
+      emmyModelOutputSchema.safeParse({
+        ...valid,
+        payload: { ...valid.payload, mascotState: "searching" },
+      }).success,
+    ).toBe(false);
+    expect(
+      emmyModelOutputSchema.safeParse({
+        ...valid,
+        payload: { ...valid.payload, rawProviderResponse: "forbidden" },
+      }).success,
+    ).toBe(false);
   });
 
   it("sends a BYOK value only into the write command and never expects it back", async () => {
@@ -92,10 +99,12 @@ describe("Emmy strict contracts", () => {
     };
     const api = createEmmyApi(adapter);
     await expect(api.setProviderKey("cerebras", "unit-test-key")).resolves.toEqual(configuration);
-    expect(calls).toEqual([{
-      command: "emmy_set_provider_key",
-      args: { request: { provider: "cerebras", key: "unit-test-key" } },
-    }]);
+    expect(calls).toEqual([
+      {
+        command: "emmy_set_provider_key",
+        args: { request: { provider: "cerebras", key: "unit-test-key" } },
+      },
+    ]);
   });
 
   it("sends a universal API configuration through one provider-independent command", async () => {
@@ -118,15 +127,19 @@ describe("Emmy strict contracts", () => {
       model: "local-model",
       replaceKey: true,
     });
-    expect(calls).toEqual([{
-      command: "emmy_set_custom_api",
-      args: { request: {
-        baseUrl: "http://127.0.0.1:1234/v1",
-        key: "",
-        model: "local-model",
-        replaceKey: true,
-      } },
-    }]);
+    expect(calls).toEqual([
+      {
+        command: "emmy_set_custom_api",
+        args: {
+          request: {
+            baseUrl: "http://127.0.0.1:1234/v1",
+            key: "",
+            model: "local-model",
+            replaceKey: true,
+          },
+        },
+      },
+    ]);
   });
 
   it("ignores malformed state events at the IPC listener", async () => {
@@ -146,7 +159,7 @@ describe("Emmy strict contracts", () => {
     expect(onState).toHaveBeenCalledTimes(1);
   });
 
-  it("returns a four-provider offline fallback outside Tauri", async () => {
+  it("returns a five-provider offline fallback outside Tauri", async () => {
     const adapter = adapterReturning(configuration);
     adapter.isAvailable = () => false;
     await expect(createEmmyApi(adapter).getConfiguration()).resolves.toMatchObject({
@@ -156,6 +169,7 @@ describe("Emmy strict contracts", () => {
         { provider: "gemini", configured: false },
         { provider: "openrouter", configured: false },
         { provider: "cerebras", configured: false },
+        { provider: "anthropic", configured: false },
       ],
     });
   });

@@ -1,6 +1,9 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup } from "@testing-library/react";
+import { cleanup, configure } from "@testing-library/react";
 import { afterEach } from "vitest";
+
+// Cold lazy chunks can take over a second on the Windows CI worker.
+configure({ asyncUtilTimeout: 4000 });
 
 Object.defineProperty(window, "matchMedia", {
   configurable: true,

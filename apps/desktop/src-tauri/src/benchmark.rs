@@ -176,6 +176,10 @@ impl BenchmarkCase {
             sort: self.sort.unwrap_or(SearchSort::Relevance),
             limit,
             cursor: None,
+            freshness: Default::default(),
+            posted_within_days: None,
+            companies: Vec::new(),
+            first_seen_after: None,
         }
     }
 }
@@ -635,6 +639,10 @@ fn audit_cursor(handle: &CatalogHandle) -> Result<CursorAudit, String> {
         sort: SearchSort::Newest,
         limit: 50,
         cursor: None,
+        freshness: Default::default(),
+        posted_within_days: None,
+        companies: Vec::new(),
+        first_seen_after: None,
     };
     let mut expected_total = None;
     let mut visited = 0_u64;

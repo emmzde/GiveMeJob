@@ -22,6 +22,12 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3);
 const ANTHROPIC_TIMEOUT: Duration = Duration::from_secs(90);
 pub(crate) const ANTHROPIC_MODEL: &str = "claude-opus-5-5";
 const STUDIO_TIMEOUT: Duration = Duration::from_secs(45);
+/// A whole chat turn (model, tools, model) on a user's own endpoint. Each
+/// request is still capped separately; self-hosted and proxy models are slower
+/// than the built-in presets the default turn budget was sized for.
+const CUSTOM_TURN_BUDGET: Duration = Duration::from_secs(90);
+/// One chat request on a user's own endpoint, same bound as a Studio task.
+const CUSTOM_REQUEST_TIMEOUT: Duration = STUDIO_TIMEOUT;
 const STUDIO_MAX_ATTEMPTS: usize = 4;
 const TRANSIENT_COOLDOWN: Duration = Duration::from_secs(10);
 const DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
@@ -322,6 +328,14 @@ type StructuredAttempt = (
 );
 
 impl LlmRouter {
+    /// Turn budget for the active connection.
+    pub(crate) fn turn_budget(&self, default: Duration) -> Duration {
+        match self.credentials.custom_api() {
+            Ok(Some(_)) => default.max(CUSTOM_TURN_BUDGET),
+            _ => default,
+        }
+    }
+
     pub(crate) fn new(credentials: Arc<CredentialManager>) -> Result<Self, LlmError> {
         Self::with_dependencies(
             Arc::new(HttpProviderTransport::new()?),
@@ -411,7 +425,7 @@ impl LlmRouter {
             };
             let started = Instant::now();
             let attempt = match timeout(
-                self.request_timeout.max(Duration::from_secs(15)),
+                self.request_timeout.max(CUSTOM_REQUEST_TIMEOUT),
                 self.transport.complete(&request, custom.key.as_str()),
             )
             .await
@@ -1179,6 +1193,29 @@ mod tests {
             }
         })
         .to_string()
+    }
+
+    #[test]
+    fn custom_connection_gets_a_longer_turn_budget() {
+        let default = Duration::from_secs(15);
+        let custom = LlmRouter::with_dependencies(
+            Arc::new(FakeProviderTransport::new(vec![])),
+            Arc::new(FakeCredentials::with_custom(
+                "https://api.example.test/v1",
+                "m",
+                "k",
+            )),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(custom.turn_budget(default), CUSTOM_TURN_BUDGET);
+        let builtin = LlmRouter::with_dependencies(
+            Arc::new(FakeProviderTransport::new(vec![])),
+            Arc::new(FakeCredentials::configured()),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(builtin.turn_budget(default), default);
     }
 
     #[tokio::test]
